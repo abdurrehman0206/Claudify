@@ -32,6 +32,7 @@
     <nav class="tabbar" role="tablist">
       <button id="tab-profiles" class="tab" role="tab" aria-selected="true">Profiles</button>
       <button id="tab-sessions" class="tab" role="tab" aria-selected="false">Sessions</button>
+      <button id="tab-usage" class="tab" role="tab" aria-selected="false">Usage</button>
     </nav>
 
     <div id="banners"></div>
@@ -58,12 +59,38 @@
         </div>
         <div class="filter-row subtle">
           <span id="sessions-status" class="hint"></span>
+          <div class="segmented" role="group" aria-label="Sort sessions by">
+            <button id="sort-recent" class="segment" aria-pressed="true">Recent</button>
+            <button id="sort-largest" class="segment" aria-pressed="false">Largest</button>
+            <button id="sort-oldest" class="segment" aria-pressed="false">Oldest</button>
+          </div>
+        </div>
+        <div class="filter-row subtle">
           <label class="check">
             <input id="filter-orphans" type="checkbox" />
             <span>Only sessions not in any profile</span>
           </label>
         </div>
         <div id="session-groups"></div>
+      </section>
+
+      <section id="view-usage" class="hidden">
+        <p class="view-intro">
+          Tokens used by Claude Code on this computer, added up from its own
+          transcripts across every profile. Chats and Cowork are not included:
+          they leave no transcript here to count.
+        </p>
+        <p id="usage-status" class="hint"></p>
+        <div id="usage-summary"></div>
+        <div class="filter-row usage-controls">
+          <h3 class="section-title">Where it went</h3>
+          <div class="segmented" role="group" aria-label="Period">
+            <button id="period-week" class="segment" aria-pressed="true">7 days</button>
+            <button id="period-month" class="segment" aria-pressed="false">30 days</button>
+            <button id="period-all" class="segment" aria-pressed="false">All time</button>
+          </div>
+        </div>
+        <div id="usage-breakdown"></div>
       </section>
 
       <section id="view-profiles">
@@ -200,7 +227,7 @@
         <p id="confirm-text" class="hint"></p>
         <div class="modal-actions">
           <button id="confirm-cancel" class="ghost-button">Cancel</button>
-          <button id="confirm-delete" class="danger-button">Move data to Trash</button>
+          <button id="confirm-action" class="danger-button">Move data to Trash</button>
         </div>
       </div>
     </div>

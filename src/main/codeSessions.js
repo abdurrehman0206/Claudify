@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 
 const paths = require('./paths');
+const diskUsage = require('./diskUsage');
 
 // Claude Code keeps its transcripts in ~/.claude/projects, which lives in the
 // OS home directory rather than the Electron user-data directory. That single
@@ -103,6 +104,44 @@ function summarise(text, limit = 120) {
 // long before the session is, and most sessions are not being used right now.
 const describeCache = new Map();
 const recordCache = new Map();
+const sidecarCache = new Map();
+
+/**
+ * Size of the folder that sits beside a transcript and shares its id.
+ *
+ * That folder is where a session's subagents, workflows and saved tool results
+ * go, and it is routinely several times the size of the transcript itself. A
+ * session's size without it is a small fraction of what the session costs.
+ *
+ * Remembered against the transcript's own mtime and size - the folder only
+ * grows while the session is active, and then the transcript moves too - with
+ * a time limit as well, for the subagent that is still writing after the main
+ * conversation has gone quiet.
+ */
+async function sidecarBytes(directory, stat) {
+  const hit = sidecarCache.get(directory);
+  const fresh =
+    hit &&
+    hit.mtimeMs === stat.mtimeMs &&
+    hit.size === stat.size &&
+    Date.now() - hit.at < 10 * 60 * 1000;
+  if (fresh) return hit.bytes;
+
+  const bytes = await diskUsage.directorySize(directory);
+  sidecarCache.set(directory, { mtimeMs: stat.mtimeMs, size: stat.size, at: Date.now(), bytes });
+  return bytes;
+}
+
+/**
+ * The project a working directory belongs to. A session started in a git
+ * worktree runs in <project>/.claude/worktrees/<name>, and grouping those
+ * under their own names scatters one project across a dozen entries.
+ */
+function projectRoot(cwd) {
+  if (!cwd) return null;
+  const match = cwd.match(/^(.*?)[\\/]\.claude(?:[\\/]|-)worktrees[\\/]/);
+  return match ? match[1] : cwd;
+}
 
 /** Drops cache entries for files that no longer exist. */
 function prune(cache, seen) {
@@ -162,6 +201,21 @@ async function describeTranscript(file) {
     }
 
     if (result.cwd && result.title) break;
+  }
+
+  // The biggest sessions tend to open with a line longer than the head - a
+  // compaction summary, a pasted file - so no line of it parses and the working
+  // directory is never seen. It is still there in the text. An unescaped
+  // "cwd":" can only be a real key: inside a string the quotes are escaped.
+  for (const [field, key] of [['cwd', 'cwd'], ['gitBranch', 'gitBranch']]) {
+    if (result[field]) continue;
+    const match = new RegExp(`"${key}":"((?:\\\\.|[^"\\\\])*)"`).exec(head);
+    if (!match) continue;
+    try {
+      result[field] = JSON.parse(`"${match[1]}"`);
+    } catch {
+      /* not a well-formed string after all */
+    }
   }
   return result;
 }
@@ -305,6 +359,7 @@ async function scanTranscripts() {
   }
 
   const seen = new Set();
+  const seenSidecars = new Set();
   const perProject = await Promise.all(
     projects
       .filter((dir) => dir.isDirectory())
@@ -333,11 +388,14 @@ async function scanTranscripts() {
           if (stat.size === 0) continue;
 
           seen.add(file);
+          const sidecar = path.join(projectPath, id);
+          seenSidecars.add(sidecar);
           found.push({
             id,
             project: dir.name,
             stat,
             detail: await describeTranscriptCached(file, stat),
+            sidecarBytes: await sidecarBytes(sidecar, stat),
           });
         }
         return found;
@@ -345,6 +403,7 @@ async function scanTranscripts() {
   );
 
   prune(describeCache, seen);
+  prune(sidecarCache, seenSidecars);
   return perProject.flat();
 }
 
@@ -362,13 +421,15 @@ async function listSessions(profiles) {
   ]);
 
   const { owners, known } = ownersBySession(records);
-  const sessions = (transcripts || []).map(({ id, project, stat, detail }) => {
+  const sessions = (transcripts || []).map(({ id, project, stat, detail, sidecarBytes: sideBytes }) => {
     const record = known.get(id);
     const ageDays = (Date.now() - stat.mtimeMs) / 86400000;
+    const transcriptBytes = diskUsage.sizeOf(stat);
     return {
       id,
       project,
       cwd: detail.cwd || null,
+      projectRoot: projectRoot(detail.cwd),
       // Claude's own title first: it is what its sidebar shows and what the
       // user set if they renamed the session themselves.
       title: (record && record.title) || detail.title || null,
@@ -377,12 +438,21 @@ async function listSessions(profiles) {
       gitBranch: detail.gitBranch || null,
       startedAt: detail.startedAt || null,
       lastActivityAt: stat.mtime.toISOString(),
-      bytes: stat.size,
+      // What the session takes up: its transcript, plus everything its
+      // subagents and tools left in the folder beside it.
+      bytes: transcriptBytes + sideBytes,
+      transcriptBytes,
       owners: owners.get(id) || [],
       expiresInDays: Math.max(0, Math.ceil(keepDays - ageDays)),
     };
   });
   sessions.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+
+  // A name for every session's project, including those whose transcript never
+  // says where it ran: the folder it is filed under is a flattened path, and a
+  // sibling session usually gives the real one.
+  const labelFor = projectLabels(sessions);
+  for (const session of sessions) session.projectName = labelFor(session.project);
 
   // Archived sessions come from the records rather than the transcripts,
   // because archiving is recorded there and an archived session may well have
@@ -476,8 +546,34 @@ function resumeURL(sessionId) {
   return `claude://resume?session=${sessionId}`;
 }
 
+/**
+ * Readable names for the folders under ~/.claude/projects, which are working
+ * directories with every separator flattened to "-" and so cannot be turned
+ * back into paths. Where a transcript recorded its real directory that is
+ * used; otherwise the folder name minus the home prefix is the best there is.
+ */
+function projectLabels(sessions) {
+  const home = os.homedir().replace(/[^A-Za-z0-9]/g, '-');
+  const labels = new Map();
+  const base = (value) => String(value).split(/[\\/]/).filter(Boolean).pop() || String(value);
+
+  for (const session of sessions || []) {
+    if (session.projectRoot) labels.set(session.project, base(session.projectRoot));
+  }
+  return (folder) => {
+    if (labels.has(folder)) return labels.get(folder);
+    // A worktree's folder is its project's folder plus a suffix.
+    const parent = folder.replace(/--claude-worktrees-.*$/, '');
+    if (labels.has(parent)) return labels.get(parent);
+    const trimmed = parent.startsWith(home) ? parent.slice(home.length) : parent;
+    return trimmed.replace(/^-+/, '') || folder;
+  };
+}
+
 module.exports = {
   projectsRoot,
+  projectRoot,
+  projectLabels,
   unarchive,
   retentionDays,
   isSessionId,

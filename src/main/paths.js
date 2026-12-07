@@ -43,6 +43,11 @@ function settingsFile() {
   return path.join(root(), 'settings.json');
 }
 
+/** Claudify's own record of token usage, built from Claude Code transcripts. */
+function usageIndexFile() {
+  return path.join(root(), 'usage-index.tsv');
+}
+
 // Profile directories are keyed by id, never by name, so renaming a profile
 // never has to touch the filesystem. The main profile is the exception: it
 // points at the existing Claude install, which Claudify did not create and
@@ -70,6 +75,7 @@ module.exports = {
   profilesRoot,
   profilesFile,
   settingsFile,
+  usageIndexFile,
   dataDirectory,
   ensureDirectories,
 };

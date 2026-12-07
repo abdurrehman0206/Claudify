@@ -64,9 +64,9 @@ How the switch gets there differs by platform:
 - **It does not trust its own UI with these promises.** Every id and path the
   window sends is checked in the main process before it reaches the disk: a
   profile's folder must sit inside Claudify's profiles folder, the existing
-  Claude install is refused as the target of any write, and the one file
-  Claudify edits in Claude's storage must be inside that profile's own session
-  folder.
+  Claude install is refused as the target of an MCP copy or a delete, and the
+  one file Claudify edits in Claude's storage must be inside that profile's own
+  session folder.
 
 ### The isolation check
 
@@ -161,8 +161,8 @@ to `.icns` and `.ico`.
 
 ### First run
 
-The Claude you already have is listed first, as **Main**, tagged *your existing
-Claude*. You do not sign in again for it — it is the same install and the same
+The Claude you already have is listed first, as **Main**, tagged *main
+install*. You do not sign in again for it — it is the same install and the same
 account you were already using, and if it is already open Claudify shows it as
 running. Rename and recolour it like any other profile.
 
@@ -173,29 +173,65 @@ Then, for each additional account:
 3. Sign in with the account you want that profile to hold.
 
 Main is deliberately not deletable, and cannot be the target of an MCP config
-copy. Its data directory is your real Claude session rather than something
-Claudify created, so no action here writes over it. It is synthesised at
-runtime and never stored in `profiles.json`, which is what makes that
-guarantee structural rather than a check someone can forget.
+copy. It is synthesised at runtime and never stored in `profiles.json`, which is
+what makes that structural rather than a check someone can forget.
+
+### Changing which account is the main one
+
+"Main" is not a setting Claude has. It is simply whatever sits in Claude's
+default data folder — what Claude opens when it is started from the Dock, from a
+`claude://` link, or by anything else that does not go through Claudify. If the
+account you now use every day lives in a profile, *Make this the main install…*
+in that profile's menu trades the two folders: the profile becomes the main
+install, and the old main install becomes an ordinary profile. Names and colours
+follow the data.
+
+Nothing is deleted or signed out, and doing it again puts everything back. It is
+three renames on one volume, so it takes no time however large the folders are,
+and if the second one fails the first is undone. Both instances have to be
+closed first, Cowork VM included.
+
+One thing does not travel: Claude keeps a list of installed plugins that names
+its own folder by absolute path. Expect Claude to rebuild it on the next start;
+if a plugin is missing after a swap, reinstalling it is the fix.
 
 ---
 
 ## Notes and limits
 
 **Each profile is a full Claude instance.** Expect several hundred MB of RAM
-for an idle one and a few GB for one with Claude Code sessions open. The figure
-on each card counts everything that instance runs — its helpers, and the Claude
-Code processes it starts, which run from inside the profile folder rather than
-from `Claude.app` and are usually the largest part. Three or four at once is
-comfortable; a dozen is not.
+for an idle one and several GB for one that is working. The figure on each card
+is what quitting that instance would give back, and is the same measure Activity
+Monitor shows as "Memory" (physical footprint — resident size, which is what
+`ps` reports, counts a virtual machine as almost nothing). It adds up three
+things, and the card names the last two when they are there:
+
+- **Claude** — the app's own helper processes, and the Claude Code processes it
+  runs, which live inside the profile folder rather than in `Claude.app`.
+- **Started by Code sessions** — whatever those went on to launch: dev servers,
+  test runs, MCP servers. Found by following each process up through its
+  parents to the instance that began it.
+- **Cowork VM** — the virtual machine Cowork runs in. It belongs to a system
+  process that names no profile, so it is matched by the disk image it holds
+  open. It is routinely larger than everything else combined.
 
 **Each profile is also a full Claude data directory.** A fresh one is small, but
 a profile that has used Cowork holds its own copy of the VM image, which alone
 runs past 10 GB. The size is shown on each card, and hovering it says how much
-is the VM image and how much is cache. *Clear cache* in a profile's menu moves
-its browser caches — the folders Chromium rebuilds on demand, and nothing else
-— to the Trash; it is refused while the profile is running and is never offered
-for your existing Claude install. Claudify does not touch the VM image.
+is the VM image and how much is cache. Two items in a profile's menu give space
+back, both by moving things to the Trash and both refused while that profile is
+running:
+
+- *Clear cache* moves the browser caches — the folders Chromium rebuilds on
+  demand, and nothing else.
+- *Clear Cowork VM image…* moves the Linux image Cowork runs in. Claude
+  downloads it again the next time Cowork is used in that profile. The disk your
+  Cowork sessions wrote to (`sessiondata.*`) is kept. What counts as "the image"
+  is taken from Claude Desktop's own rule for that folder, not guessed from file
+  sizes.
+
+Both are offered for the main install as well, since neither touches a session
+or a setting.
 
 **MCP servers are per profile — but Claudify can copy them for you.** Claude
 reads `claude_desktop_config.json` from inside the user-data directory, so a new
@@ -218,8 +254,12 @@ home directory rather than inside any profile's user-data directory. Every
 profile therefore sees every session, whether it was started in the terminal or
 in the app's Code mode.
 
-The Sessions tab lists them with their working directory, branch and first
-prompt, and *Open in…* hands one to a chosen profile. That is done with Claude's
+The Sessions tab lists them with their working directory, branch, title and
+size, and *Open in…* hands one to a chosen profile. A session's size counts the
+folder beside its transcript too — where its subagents, workflows and saved
+tool results go — which is usually most of it. Sessions can be grouped by
+profile or by project (worktrees are folded into the project they were cut
+from) and sorted by most recent, largest or oldest; every group shows its total. That is done with Claude's
 own `claude://resume?session=<id>` deep link, passed to that specific profile's
 instance, so Claude performs the import itself. Claudify only ever reads the
 transcript store; it never writes into Claude's session storage, and the session
@@ -250,6 +290,22 @@ left. To keep more, set it in `~/.claude/settings.json`:
 
 It only affects future pruning — anything already deleted is gone.
 
+**Token usage is read from the same transcripts.** The Usage tab adds up what
+Claude Code used over the last 7 days, the last 30, and all time — output,
+input, cache writes and cache reads — and breaks each period down by model and
+by project. It covers Claude Code only: ordinary chats and Cowork leave no
+transcript on this computer to count.
+
+Three things about how it counts. A response is logged several times as it
+streams, and a forked subagent's transcript begins with a copy of its parent's,
+so usage is keyed by message id across every file; on a real store, 1.8 million
+usage lines came down to 330 thousand messages. The first read of a large store
+takes about a minute and happens once, in the background; after that only
+appended bytes are read. And the result is kept in Claudify's own
+`usage-index.tsv`, so a message counted once stays counted after Claude prunes
+its transcript — "all time" starts the first time Claudify looked, not 30 days
+ago. These are token counts, not a bill: what they cost depends on your plan.
+
 **Deep links pick a winner.** `claude://` links route to whichever instance
 grabs them first, which may not be the profile you expected.
 
@@ -277,14 +333,15 @@ src/
   main/
     main.js          Electron entry, window, tray, IPC, polling
     launcher.js      starts Claude, tracks instances, isolation check
-    processes.js     which process belongs to which profile (pure, tested)
+    processes.js     which process belongs to which profile, and its memory
     locator.js       finds Claude on macOS and Windows
     guard.js         refused-switch list, path and environment validation
     store.js         profiles.json, Trash-based deletion
     paths.js         every path Claudify owns
     mcpConfig.js     copying claude_desktop_config.json between profiles
     codeSessions.js  the Sessions tab: transcripts, owners, archived
-    diskUsage.js     profile size, and which folders count as cache
+    diskUsage.js     profile size; what counts as cache and as VM image
+    tokenUsage.js    token usage index built from Claude Code transcripts
     icon.js          tray/app icons, drawn at runtime
   preload/           the narrow bridge exposed to the UI
   renderer/          the interface
@@ -297,6 +354,7 @@ test/                node --test suites, sandboxed
 |---|---|---|
 | Claudify's data | `~/Library/Application Support/Claudify` | `%APPDATA%\Claudify` |
 | A profile | `…/Claudify/Profiles/<id>` | `…\Claudify\Profiles\<id>` |
+| Usage index | `…/Claudify/usage-index.tsv` | `…\Claudify\usage-index.tsv` |
 
 ---
 

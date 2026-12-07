@@ -29,7 +29,10 @@ function isAlive(pid) {
 
 function execFileAsync(file, args, options = {}) {
   return new Promise((resolve) => {
-    execFile(file, args, { timeout: 8000, ...options }, (error, stdout) => {
+    // A full process listing with command lines runs well past Node's 1 MB
+    // default, and overflowing it fails the call rather than truncating.
+    const defaults = { timeout: 8000, maxBuffer: 64 * 1024 * 1024 };
+    execFile(file, args, { ...defaults, ...options }, (error, stdout) => {
       resolve(error ? '' : String(stdout || ''));
     });
   });
@@ -43,6 +46,7 @@ class Launcher {
     this.installation = null;
     this.usage = {};
     this.refreshing = null;
+    this.vmOwners = new Map(); // VM host pid -> profile id, or null for someone else's
     this.refreshInstallation();
   }
 
@@ -401,7 +405,8 @@ class Launcher {
       // An empty listing while instances are running means the listing failed,
       // not that they stopped using memory: keep the previous reading.
       if (procs.length || this.running.size === 0) {
-        this.usage = processes.usageByOwner(procs, this.context());
+        const vmOwners = await this.resolveVmOwners(procs);
+        this.usage = processes.usageByOwner(procs, this.context(), vmOwners);
       }
     })()
       .catch(() => {})
@@ -462,42 +467,69 @@ class Launcher {
   }
 
   /**
-   * Every process that belongs to Claude: the install itself, and anything
-   * running out of a profile folder (which is where Claude Code lives).
+   * Whose virtual machine each VM host process is.
+   *
+   * Asked once per process and remembered for its lifetime: the answer cannot
+   * change, and asking means an lsof per VM. Someone else's VM (Docker's, say)
+   * is remembered as null so it is not asked about again every few seconds.
+   */
+  async resolveVmOwners(procs) {
+    if (process.platform !== 'darwin') return this.vmOwners;
+
+    const live = new Set();
+    const directories = this.directories();
+    for (const proc of procs) {
+      if (!processes.isVirtualMachine(proc)) continue;
+      live.add(proc.pid);
+      if (this.vmOwners.has(proc.pid)) continue;
+      const output = await execFileAsync('/usr/sbin/lsof', ['-p', String(proc.pid), '-Fn']);
+      this.vmOwners.set(proc.pid, processes.ownerFromOpenFiles(output, directories));
+    }
+    for (const pid of this.vmOwners.keys()) {
+      if (!live.has(pid)) this.vmOwners.delete(pid);
+    }
+    return this.vmOwners;
+  }
+
+  /** True when a Cowork VM belonging to this profile is still up. */
+  hasVirtualMachine(id) {
+    for (const [pid, owner] of this.vmOwners) {
+      if (owner === id && isAlive(pid)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Every process on the machine, with the memory figure Activity Monitor
+   * shows where the platform can give it.
+   *
+   * It is the full list rather than just Claude's own because a process has to
+   * be traced up through its parents to find the instance that started it, and
+   * those parents are shells and package runners that are not Claude's at all.
    */
   async snapshot() {
-    const context = this.context();
-    if (!context.scope) return [];
+    if (!this.installation) return [];
 
-    let procs = [];
     if (process.platform === 'darwin') {
-      procs = processes.parsePs(
-        await execFileAsync('/bin/ps', ['-axww', '-o', 'pid=,rss=,command='])
-      );
-    } else if (process.platform === 'win32') {
-      // The roots go through the environment so a path with spaces or brackets
-      // cannot break the script or be read as a wildcard. "|" cannot appear in
-      // a Windows path, so it is a safe separator.
-      const roots = [
-        context.scope,
-        paths.profilesRoot() + path.sep,
-        paths.mainClaudeDirectory() + path.sep,
-      ];
-      procs = processes.parseWindowsProcesses(
-        await execFileAsync(
-          'powershell',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            "$roots = $env:CLAUDIFY_ROOTS -split '\\|'; Get-CimInstance Win32_Process | Where-Object { $p = $_.ExecutablePath; $p -and ($roots | Where-Object { $p.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }) } | Select-Object ProcessId,WorkingSetSize,ExecutablePath,CommandLine | ConvertTo-Json -Compress",
-          ],
-          { env: { ...process.env, CLAUDIFY_ROOTS: roots.join('|') } }
-        )
+      const [ps, top] = await Promise.all([
+        execFileAsync('/bin/ps', ['-axww', '-o', 'pid=,ppid=,rss=,command=']),
+        execFileAsync('/usr/bin/top', ['-l', '1', '-stats', 'pid,mem']),
+      ]);
+      return processes.withFootprint(processes.parsePs(ps), processes.parseTop(top));
+    }
+
+    if (process.platform === 'win32') {
+      return processes.parseWindowsProcesses(
+        await execFileAsync('powershell', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize,ExecutablePath,CommandLine | ConvertTo-Json -Compress',
+        ])
       );
     }
 
-    return procs.filter((proc) => processes.isRelevant(proc, context));
+    return [];
   }
 }
 

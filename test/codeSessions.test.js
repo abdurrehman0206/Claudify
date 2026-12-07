@@ -16,16 +16,20 @@ const PROFILE = { id: 'work', name: 'Work' };
 const recordsDir = path.join(sandbox.userData, 'Profiles', 'work', 'claude-code-sessions', 'account', 'workspace');
 const record = (name) => path.join(recordsDir, name);
 
-function transcript(id, lines) {
-  const file = path.join(sandbox.claudeConfig, 'projects', '-Users-a-app', `${id}.jsonl`);
+function transcript(id, lines, folder = '-Users-a-app') {
+  const file = path.join(sandbox.claudeConfig, 'projects', folder, `${id}.jsonl`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, lines.map((line) => JSON.stringify(line)).join('\n'));
 }
 
 test.before(() => {
-  transcript(LIVE, [{ type: 'user', cwd: '/Users/a/app', gitBranch: 'main', message: { content: 'fix the build' } }]);
+  transcript(LIVE, [{ type: 'user', cwd: '/Users/a/app/.claude/worktrees/brave-rhodes', gitBranch: 'main', message: { content: 'fix the build' } }]);
+  // What a session's subagents and tools leave beside its transcript.
+  const side = path.join(sandbox.claudeConfig, 'projects', '-Users-a-app', LIVE, 'subagents');
+  fs.mkdirSync(side, { recursive: true });
+  fs.writeFileSync(path.join(side, 'agent-1.jsonl'), Buffer.alloc(300000, 1));
   transcript(ORPHAN, [
-    { type: 'user', isCompactSummary: true, cwd: '/Users/a/other', message: { content: 'This session is being continued' } },
+    { type: 'user', isCompactSummary: true, cwd: '/Users/a/app', message: { content: 'This session is being continued' } },
     { type: 'user', message: { content: [{ type: 'text', text: 'the real first prompt' }] } },
   ]);
 
@@ -59,8 +63,11 @@ test('one pass lists sessions with owners, titles and the archived group', async
 
   const live = byId.get(LIVE);
   assert.equal(live.title, 'Renamed by hand');
-  assert.equal(live.cwd, '/Users/a/app');
+  assert.equal(live.cwd, '/Users/a/app/.claude/worktrees/brave-rhodes');
+  assert.equal(live.projectRoot, '/Users/a/app', 'a worktree session belongs to its project');
   assert.equal(live.gitBranch, 'main');
+  assert.ok(live.bytes >= 300000, 'size counts the folder beside the transcript');
+  assert.ok(live.transcriptBytes < 100000);
   assert.deepEqual(live.owners, [{ id: 'work', label: 'Work' }]);
 
   const orphan = byId.get(ORPHAN);
@@ -115,6 +122,32 @@ test('unarchive clears one flag and keeps the original beside it', () => {
   assert.equal(fs.readFileSync(path.join(recordsDir, leftovers[0]), 'utf8'), before);
 
   assert.equal(codeSessions.unarchive(file, { profileId: 'work', profileRunning: false }).ok, false, 'no longer archived');
+});
+
+test('project folders get readable names, with worktrees folded in', async () => {
+  const { sessions } = await codeSessions.listSessions([PROFILE]);
+  const label = codeSessions.projectLabels(sessions);
+  assert.equal(label('-Users-a-app'), 'app');
+  assert.equal(label('-Users-a-app--claude-worktrees-quiet-fox'), 'app');
+  assert.equal(label('-somewhere-else-entirely'), 'somewhere-else-entirely');
+
+  assert.equal(codeSessions.projectRoot('/Users/a/app'), '/Users/a/app');
+  assert.equal(codeSessions.projectRoot('/Users/a/app/.claude-worktrees/x'), '/Users/a/app');
+  assert.equal(codeSessions.projectRoot(null), null);
+});
+
+test('a session that opens with an oversized line still gets its project', async () => {
+  const BIG = '44444444-4444-4444-8444-444444444444';
+  // The first line alone is longer than the head that is read, so it never
+  // parses - which is how the largest sessions used to end up nameless.
+  transcript(BIG, [
+    { type: 'user', cwd: '/Users/a/big "quoted" project', gitBranch: 'feat/x', message: { content: 'y'.repeat(200 * 1024) } },
+  ], '-Users-a-big--quoted--project');
+  const { sessions } = await codeSessions.listSessions([PROFILE]);
+  const big = sessions.find((session) => session.id === BIG);
+  assert.equal(big.cwd, '/Users/a/big "quoted" project');
+  assert.equal(big.gitBranch, 'feat/x');
+  assert.equal(big.projectName, 'big "quoted" project');
 });
 
 test('resume links are only built for real session ids', () => {

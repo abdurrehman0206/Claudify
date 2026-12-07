@@ -200,6 +200,83 @@ class Store {
     return { ok: true };
   }
 
+  /**
+   * Makes a profile the main Claude install, by trading places with it.
+   *
+   * "Main" is not a setting Claude has: it is simply whatever sits in Claude's
+   * default data folder, which is what Claude opens when it is started from the
+   * Dock, from a link, or by anything else that does not go through Claudify.
+   * So changing which account is the main one means changing what is in that
+   * folder. The two folders are swapped, and the old main install becomes an
+   * ordinary profile - nothing is deleted, and doing it again puts it back.
+   *
+   * It is three renames within one volume, so it is instant however large the
+   * folders are and there is no moment at which data exists in neither place.
+   * If the second rename fails the first is undone. Both instances must be
+   * closed; the caller checks that, because it knows what is running.
+   */
+  swapWithMain(id) {
+    if (paths.isMain(id)) return { ok: false, error: 'That is already the main install.' };
+    const profile = this.get(id);
+    if (!profile) return { ok: false, error: 'That profile no longer exists.' };
+
+    const profileDir = guard.validateDataDirectory(paths.dataDirectory(id));
+    const mainDir = paths.mainClaudeDirectory();
+    fs.mkdirSync(profileDir, { recursive: true });
+    fs.mkdirSync(mainDir, { recursive: true });
+
+    // A rename cannot cross volumes, and a copy of this much data is exactly
+    // the slow, interruptible operation this is designed not to be.
+    if (fs.statSync(profileDir).dev !== fs.statSync(mainDir).dev) {
+      return {
+        ok: false,
+        error: 'The profile and the main install are on different volumes, so they cannot be swapped in place.',
+      };
+    }
+
+    const parked = `${profileDir}.swapping`;
+    if (fs.existsSync(parked)) {
+      return {
+        ok: false,
+        error: `An earlier swap was interrupted. Its data is in ${parked} and needs moving back by hand.`,
+      };
+    }
+
+    try {
+      fs.renameSync(mainDir, parked);
+    } catch (error) {
+      return { ok: false, error: `Could not move the main install: ${error.message}` };
+    }
+    try {
+      fs.renameSync(profileDir, mainDir);
+    } catch (error) {
+      fs.renameSync(parked, mainDir); // put it back exactly as it was
+      return { ok: false, error: `Could not move the profile into place: ${error.message}` };
+    }
+    try {
+      fs.renameSync(parked, profileDir);
+    } catch (error) {
+      return {
+        ok: false,
+        error: `The profile is now the main install, but the previous one is still at ${parked}: ${error.message}`,
+      };
+    }
+
+    // Names, colours and dates describe the account, so they follow the data.
+    const main = this.mainProfile();
+    this.settings.mainProfile = {
+      name: profile.name,
+      color: profile.color,
+      lastLaunchedAt: profile.lastLaunchedAt,
+    };
+    profile.name = main.name;
+    profile.color = main.color;
+    profile.lastLaunchedAt = main.lastLaunchedAt;
+    this.saveSettings();
+    this.saveProfiles();
+    return { ok: true, main: this.mainProfile(), profile };
+  }
+
   setClaudePath(value) {
     this.settings.claudePath = value || null;
     this.saveSettings();

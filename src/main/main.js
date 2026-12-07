@@ -11,6 +11,7 @@ const {
   shell,
   dialog,
   nativeTheme,
+  powerSaveBlocker,
 } = require('electron');
 
 const paths = require('./paths');
@@ -20,6 +21,7 @@ const codeSessions = require('./codeSessions');
 const diskUsage = require('./diskUsage');
 const guard = require('./guard');
 const icon = require('./icon');
+const tokenUsage = require('./tokenUsage');
 const { Store, COLORS } = require('./store');
 const { Launcher } = require('./launcher');
 
@@ -230,6 +232,110 @@ function ownedProfile(id) {
   return profile;
 }
 
+/** Where a profile's data lives, checked: the main install, or inside ours. */
+function profileDirectory(id) {
+  knownProfile(id);
+  return paths.isMain(id)
+    ? paths.mainClaudeDirectory()
+    : guard.validateDataDirectory(paths.dataDirectory(id));
+}
+
+/**
+ * Refuses unless the profile is fully stopped - including its Cowork VM, which
+ * is a system process that can outlive the window that started it and keeps
+ * the disk image open. Reads the process list first, so the answer is current
+ * rather than up to thirty seconds old.
+ */
+async function assertStopped(id, what) {
+  await launcher.refresh();
+  const name = knownProfile(id).name;
+  if (launcher.isRunning(id)) throw new Error(`Quit ${name} first. ${what}`);
+  if (launcher.hasVirtualMachine(id)) {
+    throw new Error(`${name}'s Cowork VM is still shutting down. Try again in a moment.`);
+  }
+}
+
+// ------------------------------------------------------------- token usage
+
+const usage = { scanning: false, progress: null, summary: null, error: null, updatedAt: null };
+let lastUsageSend = 0;
+
+// The index is a few hundred thousand entries. It is kept while the Usage tab
+// is being looked at, so that the once-a-minute refresh does not reload it from
+// disk each time, and let go a few minutes after the last request.
+let usageIndex = null;
+let usageIndexTimer = null;
+const USAGE_INDEX_IDLE_MS = 5 * 60 * 1000;
+
+function holdUsageIndex(index) {
+  usageIndex = index;
+  if (usageIndexTimer) clearTimeout(usageIndexTimer);
+  usageIndexTimer = setTimeout(() => {
+    usageIndex = null;
+    usageIndexTimer = null;
+  }, USAGE_INDEX_IDLE_MS);
+  usageIndexTimer.unref?.();
+}
+
+function usageSnapshot() {
+  return { ...usage };
+}
+
+function sendUsage({ throttle = false } = {}) {
+  if (throttle && Date.now() - lastUsageSend < 250) return;
+  lastUsageSend = Date.now();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('usage', usageSnapshot());
+  }
+}
+
+// Brings the usage index up to date in the background and tells the window
+// when there is something new. The first run reads the whole transcript store,
+// which takes about a minute on a large one; after that it is the appended
+// bytes only, and usually nothing at all.
+async function refreshUsage() {
+  if (usage.scanning) return;
+  usage.scanning = true;
+  usage.error = null;
+  sendUsage();
+
+  // macOS naps an app whose window is not in front, and a napping app reads
+  // files at a fraction of the speed. The first index is a minute of work that
+  // people will switch away from; without this it took five.
+  const awake = powerSaveBlocker.start('prevent-app-suspension');
+  try {
+    const index = await tokenUsage.refreshIndex({
+      root: codeSessions.projectsRoot(),
+      indexFile: paths.usageIndexFile(),
+      index: usageIndex,
+      onProgress: (done, total) => {
+        usage.progress = { done, total };
+        sendUsage({ throttle: true });
+      },
+    });
+    holdUsageIndex(index);
+    // Totals only move when the index did - or slowly, as the clock carries
+    // old usage out of the 7 and 30 day windows.
+    const stale = !usage.updatedAt || Date.now() - usage.updatedAt > 15 * 60 * 1000;
+    if (index.changed || !usage.summary || stale) {
+      const { sessions } = await codeSessions.listSessions(store.allProfiles());
+      usage.summary = tokenUsage.summarise(
+        index.entries,
+        Date.now(),
+        codeSessions.projectLabels(sessions)
+      );
+      usage.updatedAt = Date.now();
+    }
+  } catch (error) {
+    usage.error = error.message || String(error);
+  } finally {
+    powerSaveBlocker.stop(awake);
+    usage.scanning = false;
+    usage.progress = null;
+    sendUsage();
+  }
+}
+
 // -------------------------------------------------------------- disk usage
 
 const diskUsageCache = new Map(); // profileId -> { at, value, pending }
@@ -384,16 +490,12 @@ function registerIPC() {
     return measureProfile(id, { fresh: Boolean(fresh) });
   });
 
-  // Moves a stopped profile's Chromium caches to the Trash. Only ever a
-  // profile Claudify created, only ever the fixed list of cache folders, and
-  // to the Trash rather than deleted - the same rule as removing a profile.
+  // Moves a stopped profile's Chromium caches to the Trash. Only ever the
+  // fixed list of cache folders, and to the Trash rather than deleted - the
+  // same rule as removing a profile.
   handle('profile:clearCache', async (_event, id) => {
-    ownedProfile(id);
-    if (launcher.isRunning(id)) {
-      return { ok: false, error: 'Quit that profile first. Claude is using its cache.' };
-    }
-
-    const directory = guard.validateDataDirectory(paths.dataDirectory(id));
+    const directory = profileDirectory(id);
+    await assertStopped(id, 'Claude is using its cache.');
     const before = await measureProfile(id, { fresh: true });
     for (const cache of await diskUsage.cacheDirectories(directory)) {
       await shell.trashItem(cache);
@@ -404,6 +506,59 @@ function registerIPC() {
       movedBytes: Math.max(0, before.totalBytes - after.totalBytes),
       usage: after,
     };
+  });
+
+  // Moves a stopped profile's Cowork VM image to the Trash, leaving the disk
+  // its sessions wrote to. What counts as "the image" is Claude's own rule,
+  // in diskUsage.vmClearable. Everything is gathered into one folder first so
+  // it arrives in the Trash as a single item that can be put back whole.
+  handle('profile:clearVm', async (_event, id) => {
+    const directory = profileDirectory(id);
+    await assertStopped(id, 'Its Cowork VM has the image open.');
+
+    const targets = await diskUsage.vmClearable(directory);
+    if (targets.length === 0) return { ok: true, movedBytes: 0, usage: await measureProfile(id) };
+
+    const before = await measureProfile(id, { fresh: true });
+    const vmRoot = path.join(directory, 'vm_bundles');
+    const now = new Date();
+    const two = (value) => String(value).padStart(2, '0');
+    const stamp = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())} ${two(now.getHours())}${two(now.getMinutes())}`;
+    const holding = path.join(vmRoot, `Cowork VM image (cleared ${stamp})`);
+    for (const target of targets) {
+      const destination = path.join(holding, path.relative(vmRoot, target));
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.renameSync(target, destination);
+    }
+    await shell.trashItem(holding);
+
+    const after = await measureProfile(id, { fresh: true });
+    return {
+      ok: true,
+      movedBytes: Math.max(0, before.totalBytes - after.totalBytes),
+      usage: after,
+    };
+  });
+
+  // Makes a profile the main Claude install by swapping the two data folders.
+  // See Store.swapWithMain for what that means and why it is safe.
+  handle('profile:makeMain', async (_event, id) => {
+    ownedProfile(id);
+    await assertStopped(paths.MAIN_ID, 'Both have to be closed to trade places.');
+    await assertStopped(id, 'Both have to be closed to trade places.');
+
+    const result = store.swapWithMain(id);
+    diskUsageCache.delete(id);
+    diskUsageCache.delete(paths.MAIN_ID);
+    pushState();
+    return result;
+  });
+
+  // Answers at once with whatever is known and starts bringing it up to date;
+  // the window hears about the result on the 'usage' channel.
+  handle('usage:get', () => {
+    refreshUsage();
+    return usageSnapshot();
   });
 
   handle('settings:chooseClaude', async () => {

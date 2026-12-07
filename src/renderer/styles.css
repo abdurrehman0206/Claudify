@@ -969,3 +969,82 @@ code {
   display: block;
   margin-top: 2px;
 }
+
+/* ---------------------------------------------------------------- usage */
+
+.card-meta.faint {
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+
+.group-size {
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+.section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.usage-controls {
+  margin-top: 22px;
+}
+
+#view-usage.empty-usage .usage-controls {
+  display: none;
+}
+
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.usage-table th,
+.usage-table td {
+  padding: 8px 12px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-table th {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid var(--border);
+}
+
+.usage-table th:first-child,
+.usage-table td:first-child {
+  text-align: left;
+  color: var(--text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.usage-table td {
+  color: var(--text-dim);
+}
+
+.usage-table tbody tr + tr td {
+  border-top: 1px solid var(--border);
+}
+
+#usage-status {
+  margin-bottom: 12px;
+}

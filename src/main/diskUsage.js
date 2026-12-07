@@ -22,8 +22,56 @@ const CACHE_DIRECTORIES = [
 
 // Reported separately because it is most of the total, and because knowing
 // that is the difference between "this profile is broken" and "this profile
-// has Cowork set up". Never removed here.
-const VM_DIRECTORIES = ['vm_bundles'];
+// has Cowork set up".
+const VM_DIRECTORY = 'vm_bundles';
+const VM_BUNDLE = 'claudevm.bundle';
+
+/**
+ * What inside vm_bundles is the VM image, as opposed to what you did with it.
+ *
+ * This mirrors the rule Claude Desktop itself applies to the folder: anything
+ * beside the bundle is disposable, and inside the bundle everything is except
+ * `sessiondata.*` (the disk your Cowork sessions wrote to) and the
+ * `.cowork-adopted` marker. The image, kernel and initrd are downloads Claude
+ * fetches again when Cowork is next used. Following Claude's own list, rather
+ * than guessing from file sizes, is what makes clearing this safe to offer.
+ */
+function isVmKeepsake(name) {
+  return name.startsWith('sessiondata.') || name === '.cowork-adopted';
+}
+
+/** Full paths of the parts of a profile's VM folder that can be cleared. */
+async function vmClearable(directory) {
+  const root = path.join(directory, VM_DIRECTORY);
+  const found = [];
+  const names = async (dir) => {
+    try {
+      return await fsp.readdir(dir);
+    } catch {
+      return [];
+    }
+  };
+
+  for (const name of await names(root)) {
+    if (name === VM_BUNDLE || name === '.DS_Store') continue;
+    found.push(path.join(root, name));
+  }
+  for (const name of await names(path.join(root, VM_BUNDLE))) {
+    if (!isVmKeepsake(name)) found.push(path.join(root, VM_BUNDLE, name));
+  }
+  return found;
+}
+
+/** Size of one path, whether it is a file or a directory. */
+async function sizeOfPath(target) {
+  try {
+    const stat = await fsp.lstat(target);
+    if (stat.isDirectory()) return directorySize(target);
+    return stat.isFile() ? sizeOf(stat) : 0;
+  } catch {
+    return 0;
+  }
+}
 
 /**
  * Space actually allocated, not the file's nominal length. A VM disk image is
@@ -73,7 +121,7 @@ async function directorySize(root) {
 
 /** Size of a profile directory, with the cache and VM image broken out. */
 async function measure(directory) {
-  const result = { totalBytes: 0, cacheBytes: 0, vmBytes: 0 };
+  const result = { totalBytes: 0, cacheBytes: 0, vmBytes: 0, vmClearableBytes: 0 };
 
   let entries;
   try {
@@ -96,7 +144,13 @@ async function measure(directory) {
     }
     result.totalBytes += bytes;
     if (CACHE_DIRECTORIES.includes(entry.name)) result.cacheBytes += bytes;
-    if (VM_DIRECTORIES.includes(entry.name)) result.vmBytes += bytes;
+    if (entry.name === VM_DIRECTORY) result.vmBytes += bytes;
+  }
+
+  // What clearing the VM would actually give back, which is a little less
+  // than the folder: session data stays.
+  for (const target of await vmClearable(directory)) {
+    result.vmClearableBytes += await sizeOfPath(target);
   }
   return result;
 }
@@ -121,4 +175,6 @@ module.exports = {
   directorySize,
   measure,
   cacheDirectories,
+  vmClearable,
+  isVmKeepsake,
 };

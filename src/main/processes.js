@@ -53,7 +53,7 @@ function extractDataDir(commandLine) {
 }
 
 /**
- * Parses `ps -axww -o pid=,rss=,command=`.
+ * Parses `ps -axww -o pid=,ppid=,rss=,command=`.
  *
  * ps gives no way to tell where the executable path ends and its arguments
  * begin, and Claude's own path contains spaces. So `image` is the whole command
@@ -62,16 +62,45 @@ function extractDataDir(commandLine) {
 function parsePs(output) {
   const found = [];
   for (const line of String(output || '').split('\n')) {
-    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/);
     if (!match) continue;
     found.push({
       pid: Number(match[1]),
-      memoryBytes: Number(match[2]) * 1024, // ps reports RSS in KB
-      image: match[3],
-      commandLine: match[3],
+      ppid: Number(match[2]),
+      memoryBytes: Number(match[3]) * 1024, // ps reports RSS in KB
+      image: match[4],
+      commandLine: match[4],
     });
   }
   return found;
+}
+
+const TOP_UNITS = { B: 1, K: 1024, M: 1024 ** 2, G: 1024 ** 3, T: 1024 ** 4 };
+
+/**
+ * Parses `top -l 1 -stats pid,mem` into pid -> bytes.
+ *
+ * This is the figure Activity Monitor calls "Memory": the physical footprint.
+ * Resident size, which is all ps can report, is not a stand-in for it. It
+ * counts shared pages once per process, and - the case that matters here - it
+ * barely registers a virtual machine at all: a Cowork VM holding 4 GB shows up
+ * as a few tens of MB resident.
+ */
+function parseTop(output) {
+  const footprint = new Map();
+  for (const line of String(output || '').split('\n')) {
+    const match = line.trim().match(/^(\d+)\*?\s+(\d+(?:\.\d+)?)([BKMGT])[+-]?$/);
+    if (match) footprint.set(Number(match[1]), Math.round(parseFloat(match[2]) * TOP_UNITS[match[3]]));
+  }
+  return footprint;
+}
+
+/** Replaces resident size with footprint wherever top reported one. */
+function withFootprint(procs, footprint) {
+  if (!footprint || footprint.size === 0) return procs;
+  return procs.map((proc) =>
+    footprint.has(proc.pid) ? { ...proc, memoryBytes: footprint.get(proc.pid) } : proc
+  );
 }
 
 /** Parses `Win32_Process | ConvertTo-Json`, which is an object for one row. */
@@ -86,11 +115,14 @@ function parseWindowsProcesses(output) {
   }
   const found = [];
   for (const row of Array.isArray(parsed) ? parsed : [parsed]) {
-    if (!row || !row.ExecutablePath) continue;
+    if (!row || !row.ProcessId) continue;
+    // System processes come back with no path. They are kept, with an empty
+    // one, because the parent chain has to be walkable through them.
     found.push({
       pid: Number(row.ProcessId),
+      ppid: Number(row.ParentProcessId) || 0,
       memoryBytes: Number(row.WorkingSetSize) || 0,
-      image: String(row.ExecutablePath),
+      image: String(row.ExecutablePath || ''),
       commandLine: String(row.CommandLine || ''),
     });
   }
@@ -238,15 +270,100 @@ function ownerOf(proc, { directories, mainId, installation, platform }) {
   return isTopLevel(proc, installation, platform) ? mainId : null;
 }
 
-/** Memory and process count per profile id. */
-function usageByOwner(procs, context) {
-  const usage = {};
+const VM_IMAGE = '/System/Library/Frameworks/Virtualization.framework/';
+
+/** A macOS virtual machine host process - Cowork's, Docker's, anyone's. */
+function isVirtualMachine(proc) {
+  return proc.image.startsWith(VM_IMAGE) && proc.image.includes('VirtualMachine');
+}
+
+/**
+ * Picks the profile whose folder a set of open file paths falls under, as
+ * reported by `lsof -Fn` (one "n<path>" line per open file).
+ *
+ * This is the only way to tell whose VM a VM is. The host process belongs to
+ * the system, is parented to launchd, and names nothing on its command line -
+ * but it holds the disk image open, and that sits inside a profile folder.
+ */
+function ownerFromOpenFiles(lsofOutput, directories, platform = 'darwin') {
+  const { sep } = pathFor(platform);
+  for (const line of String(lsofOutput || '').split('\n')) {
+    if (!line.startsWith('n/')) continue;
+    const file = line.slice(1).toLowerCase();
+    for (const [directory, id] of directories) {
+      if (file.startsWith(directory + sep)) return id;
+    }
+  }
+  return null;
+}
+
+/**
+ * Memory and process count per profile id, split three ways:
+ *
+ *   app       Claude itself: its helpers and the Claude Code processes it runs
+ *   children  whatever those went on to start - dev servers, test runs, MCP
+ *             servers - found by walking parent pids up to something of ours
+ *   vm        the Cowork virtual machine, attributed through `vmOwners`
+ *             (pid -> profile id), which the caller resolves from open files
+ *
+ * The total is what quitting that instance gives back, which is the question
+ * the number on the card is there to answer.
+ */
+function usageByOwner(procs, context, vmOwners = new Map()) {
+  const byPid = new Map(procs.map((proc) => [proc.pid, proc]));
+  const direct = new Map(); // pid -> profile id, by a signal of its own
   for (const proc of procs) {
-    const id = ownerOf(proc, context);
-    if (!id) continue;
-    if (!usage[id]) usage[id] = { processes: 0, memoryBytes: 0 };
+    // Only a process that is part of Claude, or carries the switch, gets to
+    // claim a profile by naming its folder. `vim <profile>/config.json` does
+    // not belong to that profile.
+    if (isRelevant(proc, context) || proc.commandLine.includes(USER_DATA_FLAG)) {
+      const id = ownerOf(proc, context);
+      if (id) direct.set(proc.pid, id);
+    }
+  }
+
+  const inherited = new Map(); // pid -> profile id or null, memoised
+  const ancestorOwner = (proc) => {
+    const trail = [];
+    let current = proc;
+    let found = null;
+    // The trail guards against a pid cycle, which a listing taken while
+    // processes come and go can contain.
+    while (current && !trail.includes(current.pid)) {
+      if (direct.has(current.pid)) {
+        found = direct.get(current.pid);
+        break;
+      }
+      if (inherited.has(current.pid)) {
+        found = inherited.get(current.pid);
+        break;
+      }
+      trail.push(current.pid);
+      current = byPid.get(current.ppid);
+    }
+    for (const pid of trail) inherited.set(pid, found);
+    return found;
+  };
+
+  const usage = {};
+  const add = (id, part, proc) => {
+    if (!usage[id]) {
+      usage[id] = { processes: 0, memoryBytes: 0, appBytes: 0, childBytes: 0, vmBytes: 0 };
+    }
     usage[id].processes += 1;
     usage[id].memoryBytes += proc.memoryBytes;
+    usage[id][part] += proc.memoryBytes;
+  };
+
+  for (const proc of procs) {
+    if (direct.has(proc.pid)) {
+      add(direct.get(proc.pid), 'appBytes', proc);
+    } else if (vmOwners.get(proc.pid)) {
+      add(vmOwners.get(proc.pid), 'vmBytes', proc);
+    } else {
+      const id = ancestorOwner(proc);
+      if (id) add(id, 'childBytes', proc);
+    }
   }
   return usage;
 }
@@ -304,7 +421,11 @@ module.exports = {
   fold,
   extractDataDir,
   parsePs,
+  parseTop,
+  withFootprint,
   parseWindowsProcesses,
+  isVirtualMachine,
+  ownerFromOpenFiles,
   installScope,
   inScope,
   isRelevant,

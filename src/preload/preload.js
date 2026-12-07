@@ -30,6 +30,13 @@ contextBridge.exposeInMainWorld('claudify', {
 
   diskUsage: (payload) => ipcRenderer.invoke('profile:usage', payload),
   clearCache: (id) => ipcRenderer.invoke('profile:clearCache', id),
+  clearVm: (id) => ipcRenderer.invoke('profile:clearVm', id),
+  makeMain: (id) => ipcRenderer.invoke('profile:makeMain', id),
+
+  getUsage: () => ipcRenderer.invoke('usage:get'),
+  onUsage: (callback) => {
+    ipcRenderer.on('usage', (_event, usage) => callback(usage));
+  },
 
   chooseClaude: () => ipcRenderer.invoke('settings:chooseClaude'),
   clearClaude: () => ipcRenderer.invoke('settings:clearClaude'),

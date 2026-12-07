@@ -16,7 +16,6 @@ let state = {
 
 let editorTarget = null; // null = creating, otherwise the profile being edited
 let editorColor = 'blue';
-let deleteTarget = null;
 let openMenuId = null;
 let dismissedError = null;
 let mcpTarget = null;
@@ -193,6 +192,19 @@ function loadAllDiskUsage() {
   for (const profile of state.profiles) loadDiskUsage(profile.id);
 }
 
+/** What a running instance's memory is made of, when it is more than Claude. */
+function memoryBreakdown(usage) {
+  if (!usage) return '';
+  const worthNaming = 50 * 1024 * 1024;
+  const parts = [];
+  if (usage.vmBytes >= worthNaming) parts.push(`Cowork VM ${formatBytes(usage.vmBytes)}`);
+  if (usage.childBytes >= worthNaming) {
+    parts.push(`started by Code sessions ${formatBytes(usage.childBytes)}`);
+  }
+  if (!parts.length) return '';
+  return [`Claude ${formatBytes(usage.appBytes)}`, ...parts].join(' · ');
+}
+
 /** Where the space went, for the two parts that are worth naming. */
 function diskBreakdown(size) {
   const worthNaming = 1024 * 1024; // an empty folder is not a VM image
@@ -202,19 +214,57 @@ function diskBreakdown(size) {
   return parts.join(' · ');
 }
 
-async function clearCache(profile) {
-  const result = await api.clearCache(profile.id);
+async function clearSpace(profile, kind) {
+  const what = kind === 'vm' ? 'Cowork VM image' : 'cache';
+  const result = await (kind === 'vm' ? api.clearVm(profile.id) : api.clearCache(profile.id));
   if (!result || result.error) {
-    showError((result && result.error) || 'Could not clear the cache.');
+    showError((result && result.error) || `Could not clear the ${what}.`);
     return;
   }
   if (result.usage) disk[profile.id] = result.usage;
   showNotice(
     result.movedBytes
-      ? `Moved ${formatBytes(result.movedBytes)} of ${profile.name}'s cache to the Trash. Empty the Trash to get the space back.`
-      : `${profile.name} had no cache to clear.`
+      ? `Moved ${formatBytes(result.movedBytes)} of ${profile.name}'s ${what} to the Trash. Empty the Trash to get the space back.`
+      : `${profile.name} had no ${what} to clear.`
   );
   renderList();
+}
+
+function confirmClearVm(profile) {
+  const bytes = (disk[profile.id] || {}).vmClearableBytes || 0;
+  askConfirm({
+    title: `Clear ${profile.name}'s Cowork VM image?`,
+    text:
+      `This moves ${formatBytes(bytes)} to the Trash: the Linux image Cowork runs in. ` +
+      'Claude downloads it again the next time you use Cowork in this profile, which takes a few minutes. ' +
+      'The disk your Cowork sessions wrote to is kept, and so are your sign-in, chats and Code sessions.',
+    action: 'Move image to Trash',
+    danger: true,
+    run: () => clearSpace(profile, 'vm'),
+  });
+}
+
+function confirmMakeMain(profile) {
+  const main = state.profiles.find((p) => p.kind === 'main');
+  askConfirm({
+    title: `Make “${profile.name}” the main install?`,
+    text:
+      `“${profile.name}” becomes what Claude opens on its own — from the Dock, from links, from anything that does not go through Claudify. ` +
+      `“${main ? main.name : 'Main'}”, the current main install, becomes an ordinary profile here. ` +
+      'The two data folders trade places; nothing is deleted or signed out, and doing this again puts them back.',
+    action: 'Make main',
+    danger: false,
+    run: async () => {
+      const result = await api.makeMain(profile.id);
+      if (!result || result.error) {
+        showError((result && result.error) || 'Could not change the main install.');
+        return;
+      }
+      showNotice(`“${result.main.name}” is now the main Claude install.`);
+      await refresh();
+      loadSessions();
+    },
+  });
 }
 
 // ----------------------------------------------------------------- cards
@@ -249,7 +299,9 @@ function buildCard(profile) {
   if (profile.kind === 'main') {
     const tag = document.createElement('span');
     tag.className = 'tag';
-    tag.textContent = 'your existing Claude';
+    // Whatever Claude opens by default - the install you already had, until
+    // you make a different profile the main one.
+    tag.textContent = 'main install';
     nameRow.appendChild(tag);
   }
   body.appendChild(nameRow);
@@ -278,6 +330,18 @@ function buildCard(profile) {
   }
   meta.textContent = bits.join(' · ');
   body.appendChild(meta);
+
+  // One total hides what it is made of, and the parts are not what you would
+  // guess: a Cowork VM is routinely larger than Claude itself.
+  if (running) {
+    const detail = memoryBreakdown((state.usage || {})[profile.id]);
+    if (detail) {
+      const line = document.createElement('div');
+      line.className = 'card-meta faint';
+      line.textContent = detail;
+      body.appendChild(line);
+    }
+  }
 
   if (unverified) {
     const warn = document.createElement('div');
@@ -370,24 +434,52 @@ function buildMenu(profile) {
   // The main profile is the Claude install you already had. Copying a config
   // over its own, or deleting it, would act on your real session rather than
   // on anything Claudify created, so neither is offered.
-  if (profile.kind !== 'main') {
-    item('Copy MCP config from…', () => openMcpDialog(profile));
+  const isMain = profile.kind === 'main';
+  const running = Boolean(state.running[profile.id]);
+  const size = disk[profile.id] || {};
 
-    // Only the caches Chromium rebuilds on its own, and only to the Trash.
-    const running = Boolean(state.running[profile.id]);
-    const cacheBytes = (disk[profile.id] || {}).cacheBytes || 0;
-    item(
-      cacheBytes ? `Clear cache (${formatBytes(cacheBytes)})` : 'Clear cache',
-      () => clearCache(profile),
-      {
-        disabled: running || !cacheBytes,
-        title: running
-          ? 'Quit this profile first — Claude is using its cache.'
-          : 'Moves this profile\'s browser caches to the Trash. Sign-in and settings are untouched.',
-      }
-    );
+  if (!isMain) item('Copy MCP config from…', () => openMcpDialog(profile));
 
+  menu.appendChild(document.createElement('hr'));
+
+  // Both of these remove only what Claude fetches or rebuilds by itself, and
+  // both go to the Trash - which is why they are offered for the main install
+  // too, where nothing else here is.
+  const megabyte = 1024 * 1024;
+  item(
+    size.cacheBytes >= megabyte ? `Clear cache (${formatBytes(size.cacheBytes)})` : 'Clear cache',
+    () => clearSpace(profile, 'cache'),
+    {
+      disabled: running || !(size.cacheBytes >= megabyte),
+      title: running
+        ? 'Quit this profile first — Claude is using its cache.'
+        : 'Moves this profile\'s browser caches to the Trash. Sign-in and settings are untouched.',
+    }
+  );
+  item(
+    size.vmClearableBytes >= megabyte
+      ? `Clear Cowork VM image (${formatBytes(size.vmClearableBytes)})…`
+      : 'Clear Cowork VM image',
+    () => confirmClearVm(profile),
+    {
+      disabled: running || !(size.vmClearableBytes >= megabyte),
+      title: running
+        ? 'Quit this profile first — its Cowork VM has the image open.'
+        : 'Moves the Linux image Cowork runs in to the Trash. Claude downloads it again when needed.',
+    }
+  );
+
+  if (!isMain) {
+    const main = state.profiles.find((p) => p.kind === 'main');
+    const mainRunning = Boolean(main && state.running[main.id]);
     menu.appendChild(document.createElement('hr'));
+    item('Make this the main install…', () => confirmMakeMain(profile), {
+      disabled: running || mainRunning,
+      title:
+        running || mainRunning
+          ? 'Quit this profile and the main install first — both have to be closed to trade places.'
+          : 'Makes this the account Claude opens on its own, outside Claudify.',
+    });
     item('Delete profile…', () => confirmDelete(profile), { destructive: true });
   }
 
@@ -443,6 +535,7 @@ let sessionsLoaded = false;
 let openTarget = null;
 let sessionGrouping = 'profile';
 let sessionSearch = '';
+let sessionSort = 'recent';
 let orphansOnly = false;
 const collapsedGroups = new Set();
 let sessionTimer = null;
@@ -452,11 +545,13 @@ let sessionsFingerprint = null;
 
 function switchTab(name) {
   activeTab = name;
-  $('view-profiles').classList.toggle('hidden', name !== 'profiles');
-  $('view-sessions').classList.toggle('hidden', name !== 'sessions');
-  $('tab-profiles').setAttribute('aria-selected', String(name === 'profiles'));
-  $('tab-sessions').setAttribute('aria-selected', String(name === 'sessions'));
+  for (const tab of ['profiles', 'sessions', 'usage']) {
+    $(`view-${tab}`).classList.toggle('hidden', name !== tab);
+    $(`tab-${tab}`).setAttribute('aria-selected', String(name === tab));
+  }
   $('new-btn').classList.toggle('hidden', name !== 'profiles');
+  if (name === 'usage') openUsage();
+  else closeUsage();
   if (name === 'sessions') {
     if (!sessionsLoaded) loadSessions();
     // Transcripts change while you work, so keep the list live -- but only
@@ -523,7 +618,7 @@ function buildSessionRow(session) {
   // yields a title, the project and when it last ran at least narrow it down.
   name.textContent =
     session.title ||
-    (session.cwd
+    (session.projectName
       ? `${projectLabel(session)} · ${relativeTime(session.lastActivityAt).replace('Last opened ', '')}`
       : session.id);
   if (!session.title) name.classList.add('untitled');
@@ -561,6 +656,12 @@ function buildSessionRow(session) {
   bits.push(relativeTime(session.lastActivityAt).replace('Last opened ', ''));
   bits.push(formatBytes(session.bytes));
   meta.textContent = bits.join(' · ');
+  // Most of a large session is not the conversation but what its subagents
+  // and tools left beside it.
+  const side = session.bytes - (session.transcriptBytes || 0);
+  if (side >= 1024 * 1024) {
+    meta.title = `Transcript ${formatBytes(session.transcriptBytes)} · subagents and tool results ${formatBytes(side)}`;
+  }
   body.appendChild(meta);
 
   // Claude prunes transcripts on its own schedule; once one goes there is
@@ -603,17 +704,27 @@ function matchesSearch(session) {
   );
 }
 
+const SESSION_ORDER = {
+  recent: (a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt),
+  oldest: (a, b) => a.lastActivityAt.localeCompare(b.lastActivityAt),
+  largest: (a, b) => b.bytes - a.bytes,
+};
+
 function visibleSessions() {
-  return sessions.filter(
-    (session) =>
-      matchesSearch(session) && (!orphansOnly || session.owners.length === 0)
-  );
+  return sessions
+    .filter(
+      (session) =>
+        matchesSearch(session) && (!orphansOnly || session.owners.length === 0)
+    )
+    .sort(SESSION_ORDER[sessionSort]);
 }
 
+const totalBytes = (items) => items.reduce((sum, session) => sum + (session.bytes || 0), 0);
+
+// A session in a git worktree belongs to the project the worktree was cut
+// from, not to a project named after the worktree.
 function projectLabel(session) {
-  if (!session.cwd) return 'Unknown project';
-  const parts = session.cwd.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || session.cwd;
+  return session.projectName || 'Unknown project';
 }
 
 /**
@@ -632,7 +743,10 @@ function groupSessions() {
       if (!byProject.has(key)) byProject.set(key, []);
       byProject.get(key).push(session);
     }
-    for (const [label, items] of [...byProject].sort((a, b) => b[1].length - a[1].length)) {
+    // Largest first when that is what is being looked for; otherwise the
+    // project with the most sessions.
+    const weight = (items) => (sessionSort === 'largest' ? totalBytes(items) : items.length);
+    for (const [label, items] of [...byProject].sort((a, b) => weight(b[1]) - weight(a[1]))) {
       groups.push({ key: `project:${label}`, label, sessions: items });
     }
     return groups;
@@ -748,6 +862,9 @@ function renderSessions() {
 
   $('group-profile').setAttribute('aria-pressed', String(sessionGrouping === 'profile'));
   $('group-project').setAttribute('aria-pressed', String(sessionGrouping === 'project'));
+  for (const order of Object.keys(SESSION_ORDER)) {
+    $(`sort-${order}`).setAttribute('aria-pressed', String(sessionSort === order));
+  }
 
   const orphanCount = sessions.filter((s) => s.owners.length === 0).length;
   const status = $('sessions-status');
@@ -759,7 +876,7 @@ function renderSessions() {
   } else {
     status.appendChild(
       document.createTextNode(
-        `${sessions.length} on this computer · ${orphanCount} in no profile · kept ${retention} days`
+        `${sessions.length} sessions · ${formatBytes(totalBytes(sessions))} · ${orphanCount} in no profile · kept ${retention} days`
       )
     );
 
@@ -812,6 +929,11 @@ function renderSessions() {
     count.className = 'group-count';
     count.textContent = String(group.sessions.length);
     header.appendChild(count);
+
+    const size = document.createElement('span');
+    size.className = 'group-size';
+    size.textContent = formatBytes(totalBytes(group.sessions));
+    header.appendChild(size);
 
     header.addEventListener('click', () => {
       if (collapsedGroups.has(group.key)) collapsedGroups.delete(group.key);
@@ -917,6 +1039,134 @@ function launcher_isRunning(id) {
 function closeOpenDialog() {
   $('open-backdrop').classList.add('hidden');
   openTarget = null;
+}
+
+// ----------------------------------------------------------------- usage
+
+const PERIOD_LABELS = { week: 'Last 7 days', month: 'Last 30 days', all: 'All time' };
+const USAGE_ROWS = [
+  ['output', 'Output'],
+  ['input', 'Input'],
+  ['cacheWrite', 'Cache write'],
+  ['cacheRead', 'Cache read'],
+  ['messages', 'Responses'],
+];
+
+let usage = { scanning: false, progress: null, summary: null, error: null };
+let usagePeriod = 'week';
+let usageTimer = null;
+
+async function openUsage() {
+  renderUsage();
+  usage = (await api.getUsage()) || usage;
+  renderUsage();
+  // Asking again brings the index up to date, which costs next to nothing
+  // once it exists: only bytes appended since the last look are read.
+  if (!usageTimer) usageTimer = setInterval(() => api.getUsage(), 60000);
+}
+
+function closeUsage() {
+  if (usageTimer) clearInterval(usageTimer);
+  usageTimer = null;
+}
+
+/** 1,234 below ten thousand; 12.3K, 4.56M, 1.20B above. */
+function formatCount(value) {
+  const n = Number(value) || 0;
+  if (n < 10000) return n.toLocaleString();
+  for (const [unit, size] of [['B', 1e9], ['M', 1e6], ['K', 1e3]]) {
+    if (n >= size) {
+      const scaled = n / size;
+      return `${scaled.toFixed(scaled >= 100 ? 0 : scaled >= 10 ? 1 : 2)}${unit}`;
+    }
+  }
+  return String(n);
+}
+
+function usageTable(headings, rows) {
+  const table = document.createElement('table');
+  table.className = 'usage-table';
+
+  const head = table.createTHead().insertRow();
+  for (const heading of headings) {
+    const th = document.createElement('th');
+    th.textContent = heading;
+    head.appendChild(th);
+  }
+
+  const body = table.createTBody();
+  for (const cells of rows) {
+    const row = body.insertRow();
+    cells.forEach((cell, index) => {
+      const td = row.insertCell();
+      td.textContent = index === 0 ? cell : formatCount(cell);
+      // The compact figure is for reading; the exact one is a hover away.
+      if (index > 0) td.title = Number(cell).toLocaleString();
+    });
+  }
+  return table;
+}
+
+function renderUsage() {
+  for (const period of Object.keys(PERIOD_LABELS)) {
+    $(`period-${period}`).setAttribute('aria-pressed', String(usagePeriod === period));
+  }
+
+  const status = $('usage-status');
+  const summary = usage.summary;
+  if (usage.error) {
+    status.textContent = `Could not read the transcripts: ${usage.error}`;
+  } else if (usage.scanning && usage.progress && usage.progress.total > 0) {
+    const percent = Math.floor((usage.progress.done / usage.progress.total) * 100);
+    status.textContent = summary
+      ? `Reading new transcript data… ${percent}%`
+      : `Reading ${formatBytes(usage.progress.total)} of transcripts for the first time… ${percent}%. This happens once.`;
+  } else if (!summary) {
+    status.textContent = 'Looking at the transcripts…';
+  } else if (!summary.messages) {
+    status.textContent = 'No Claude Code usage found on this computer yet.';
+  } else {
+    const since = new Date(summary.earliest).toLocaleDateString(undefined, {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+    });
+    // Claudify keeps its own record, so this reaches back past what Claude
+    // has since pruned - but no further than the first time it looked.
+    status.textContent = `All time starts ${since}, the oldest usage Claudify has seen.`;
+  }
+
+  const summaryHost = $('usage-summary');
+  const breakdownHost = $('usage-breakdown');
+  summaryHost.textContent = '';
+  breakdownHost.textContent = '';
+  $('view-usage').classList.toggle('empty-usage', !summary || !summary.messages);
+  if (!summary || !summary.messages) return;
+
+  const periods = Object.keys(PERIOD_LABELS);
+  summaryHost.appendChild(
+    usageTable(
+      ['Tokens', ...periods.map((period) => PERIOD_LABELS[period])],
+      USAGE_ROWS.map(([field, label]) => [
+        label,
+        ...periods.map((period) => summary.periods[period][field]),
+      ])
+    )
+  );
+
+  const breakdown = summary.breakdown[usagePeriod];
+  const columns = ['Output', 'Input', 'Cache write', 'Cache read'];
+  const cells = (entry) => [entry.name, entry.output, entry.input, entry.cacheWrite, entry.cacheRead];
+  for (const [title, entries] of [['By model', breakdown.models], ['By project', breakdown.projects.slice(0, 15)]]) {
+    if (!entries.length) continue;
+    breakdownHost.appendChild(usageTable([title, ...columns], entries.map(cells)));
+  }
+  if (!breakdown.models.length) {
+    const note = document.createElement('p');
+    note.className = 'hint';
+    note.textContent = 'Nothing in this period.';
+    breakdownHost.appendChild(note);
+  }
 }
 
 // ---------------------------------------------------------------- editor
@@ -1314,17 +1564,37 @@ function closeSettings() {
 
 // ---------------------------------------------------------------- delete
 
-function confirmDelete(profile) {
-  deleteTarget = profile;
-  $('confirm-title').textContent = `Delete “${profile.name}”?`;
-  $('confirm-text').textContent =
-    'The signed-in session and all data for this profile move to the Trash. You can put them back until the Trash is emptied.';
+// One confirmation dialog for everything that needs one. What it will do on
+// "yes" is held here rather than in the DOM.
+let pendingConfirm = null;
+
+function askConfirm({ title, text, action, danger, run }) {
+  pendingConfirm = run;
+  $('confirm-title').textContent = title;
+  $('confirm-text').textContent = text;
+  const button = $('confirm-action');
+  button.textContent = action;
+  button.className = danger ? 'danger-button' : 'primary-button';
   $('confirm-backdrop').classList.remove('hidden');
+}
+
+function confirmDelete(profile) {
+  askConfirm({
+    title: `Delete “${profile.name}”?`,
+    text: 'The signed-in session and all data for this profile move to the Trash. You can put them back until the Trash is emptied.',
+    action: 'Move data to Trash',
+    danger: true,
+    run: async () => {
+      const result = await api.removeProfile(profile.id);
+      if (result && result.error) showError(result.error);
+      await refresh();
+    },
+  });
 }
 
 function closeConfirm() {
   $('confirm-backdrop').classList.add('hidden');
-  deleteTarget = null;
+  pendingConfirm = null;
 }
 
 // ------------------------------------------------------------------ wire
@@ -1375,6 +1645,23 @@ function wire() {
     sessionGrouping = 'project';
     renderSessions();
   });
+  for (const order of Object.keys(SESSION_ORDER)) {
+    $(`sort-${order}`).addEventListener('click', () => {
+      sessionSort = order;
+      renderSessions();
+    });
+  }
+  for (const period of Object.keys(PERIOD_LABELS)) {
+    $(`period-${period}`).addEventListener('click', () => {
+      usagePeriod = period;
+      renderUsage();
+    });
+  }
+  $('tab-usage').addEventListener('click', () => switchTab('usage'));
+  api.onUsage((next) => {
+    usage = next;
+    if (activeTab === 'usage') renderUsage();
+  });
   $('filter-orphans').addEventListener('change', (event) => {
     orphansOnly = event.target.checked;
     renderSessions();
@@ -1411,12 +1698,10 @@ function wire() {
   });
 
   $('confirm-cancel').addEventListener('click', closeConfirm);
-  $('confirm-delete').addEventListener('click', async () => {
-    if (!deleteTarget) return;
-    const result = await api.removeProfile(deleteTarget.id);
+  $('confirm-action').addEventListener('click', async () => {
+    const run = pendingConfirm;
     closeConfirm();
-    if (result && result.error) showError(result.error);
-    await refresh();
+    if (run) await run();
   });
 
   // Click outside closes the open dropdown or row menu; Escape closes whatever
