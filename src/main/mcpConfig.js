@@ -1,10 +1,10 @@
 'use strict';
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 
 const paths = require('./paths');
+const guard = require('./guard');
 
 const FILE_NAME = 'claude_desktop_config.json';
 
@@ -12,17 +12,6 @@ const FILE_NAME = 'claude_desktop_config.json';
 // and the signed-in session in Local Storage / Network / Cookies alongside it.
 // Copying anything beyond this file risks carrying an account between profiles,
 // which would quietly undo the isolation Claudify exists to provide.
-
-/** The stock Claude Desktop user-data directory - what plain Claude uses. */
-function mainInstallDirectory() {
-  if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'Claude');
-  }
-  if (process.platform === 'win32') {
-    return path.join(process.env.APPDATA || os.homedir(), 'Claude');
-  }
-  return path.join(os.homedir(), '.config', 'Claude');
-}
 
 function configPathIn(directory) {
   return path.join(directory, FILE_NAME);
@@ -62,11 +51,11 @@ function summarise(file) {
 function listSources(profiles, excludeProfileId) {
   const sources = [];
 
-  const main = summarise(configPathIn(mainInstallDirectory()));
+  const main = summarise(configPathIn(paths.mainClaudeDirectory()));
   sources.push({
     id: 'main',
     label: 'My main Claude install',
-    detail: mainInstallDirectory(),
+    detail: paths.mainClaudeDirectory(),
     ...main,
   });
 
@@ -86,9 +75,9 @@ function listSources(profiles, excludeProfileId) {
 }
 
 function sourceDirectory(sourceId) {
-  return sourceId === 'main'
-    ? mainInstallDirectory()
-    : paths.dataDirectory(sourceId);
+  return paths.isMain(sourceId)
+    ? paths.mainClaudeDirectory()
+    : guard.validateDataDirectory(paths.dataDirectory(sourceId));
 }
 
 /**
@@ -96,7 +85,25 @@ function sourceDirectory(sourceId) {
  * alongside as a timestamped .bak first, so this is always undoable by hand.
  */
 function copyInto(profileId, sourceId) {
-  const sourceFile = configPathIn(sourceDirectory(sourceId));
+  // The main profile is the Claude install you already had. Hiding the menu
+  // item is not what keeps its config from being overwritten - this is. The
+  // directory check then holds for every other id, however it got here.
+  if (paths.isMain(profileId)) {
+    return {
+      ok: false,
+      error: 'That is your existing Claude install. Claudify does not write over its configuration.',
+    };
+  }
+
+  let targetDirectory;
+  let sourceFile;
+  try {
+    targetDirectory = guard.validateDataDirectory(paths.dataDirectory(profileId));
+    sourceFile = configPathIn(sourceDirectory(sourceId));
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+
   const source = read(sourceFile);
 
   if (!source) {
@@ -108,7 +115,6 @@ function copyInto(profileId, sourceId) {
     };
   }
 
-  const targetDirectory = paths.dataDirectory(profileId);
   const targetFile = configPathIn(targetDirectory);
 
   try {
@@ -131,7 +137,6 @@ function copyInto(profileId, sourceId) {
 
 module.exports = {
   FILE_NAME,
-  mainInstallDirectory,
   configPathIn,
   listSources,
   copyInto,

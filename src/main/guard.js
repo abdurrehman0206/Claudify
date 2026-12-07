@@ -57,9 +57,21 @@ function normalizeSwitch(argument) {
   return body.toLowerCase();
 }
 
+/**
+ * Matches by prefix, as Claude's own check does: "--remote-debugging-port-x"
+ * is refused there too, and so is --ignore-certificate-errors-spki-list.
+ */
+function isRefused(argument) {
+  const name = normalizeSwitch(argument);
+  for (const refused of REFUSED_SWITCHES) {
+    if (name.startsWith(refused)) return true;
+  }
+  return false;
+}
+
 function validateArguments(args) {
   for (const arg of args) {
-    if (REFUSED_SWITCHES.has(normalizeSwitch(arg))) {
+    if (isRefused(arg)) {
       throw new Error(
         `Refusing to launch: "${arg}" is a switch Claude Desktop rejects at startup.`
       );
@@ -93,6 +105,7 @@ module.exports = {
   REFUSED_SWITCHES,
   STRIPPED_ENV,
   normalizeSwitch,
+  isRefused,
   validateArguments,
   validateDataDirectory,
   cleanEnvironment,

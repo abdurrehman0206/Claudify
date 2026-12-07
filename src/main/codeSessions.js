@@ -1,6 +1,7 @@
 'use strict';
 
 const fs = require('fs');
+const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
 
@@ -16,10 +17,13 @@ const paths = require('./paths');
 // import itself through a supported path.
 //
 // This module is read-only with exactly one exception: `unarchive` clears the
-// isArchived flag on a session record, because Claude can set that flag but
-// offers no way to clear it. That write is kept as narrow as the problem
-// allows -- one boolean, one file, the original kept beside it, and refused
-// while the owning profile is running.
+// isArchived flag on a session record. That write is kept as narrow as the
+// problem allows -- one boolean, one file, the original kept beside it, only
+// inside a profile's own session folder, and refused while that profile runs.
+//
+// Everything that reads is asynchronous. This runs in Electron's main process,
+// where a synchronous pass over a few hundred files stalls the whole app, and
+// the Sessions tab repeats it on a timer for as long as it is open.
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEAD_BYTES = 64 * 1024;
@@ -44,9 +48,9 @@ const DEFAULT_RETENTION_DAYS = 30;
  * profile. Surfacing the remaining window is the only useful warning we can
  * give, since the deletion happens outside Claudify entirely.
  */
-function retentionDays() {
+async function retentionDays() {
   try {
-    const raw = fs.readFileSync(path.join(configRoot(), 'settings.json'), 'utf8');
+    const raw = await fsp.readFile(path.join(configRoot(), 'settings.json'), 'utf8');
     const value = Number(JSON.parse(raw).cleanupPeriodDays);
     return Number.isFinite(value) && value > 0 ? value : DEFAULT_RETENTION_DAYS;
   } catch {
@@ -59,23 +63,17 @@ function isSessionId(value) {
 }
 
 /** Reads the first chunk of a transcript without pulling a 40 MB file into memory. */
-function readHead(file) {
+async function readHead(file) {
   let handle;
   try {
-    handle = fs.openSync(file, 'r');
+    handle = await fsp.open(file, 'r');
     const buffer = Buffer.alloc(HEAD_BYTES);
-    const read = fs.readSync(handle, buffer, 0, HEAD_BYTES, 0);
-    return buffer.toString('utf8', 0, read);
+    const { bytesRead } = await handle.read(buffer, 0, HEAD_BYTES, 0);
+    return buffer.toString('utf8', 0, bytesRead);
   } catch {
     return '';
   } finally {
-    if (handle !== undefined) {
-      try {
-        fs.closeSync(handle);
-      } catch {
-        /* ignore */
-      }
-    }
+    if (handle) await handle.close().catch(() => {});
   }
 }
 
@@ -99,18 +97,26 @@ function summarise(text, limit = 120) {
   return `${clean.slice(0, limit - 1)}…`;
 }
 
-// Keyed by path, invalidated on mtime or size change. The interesting fields
-// all come from the head of the file and never change once written, so a
-// refresh only has to re-read transcripts that actually moved -- which is what
-// makes polling this list cheap enough to do while the tab is open.
+// Both caches are keyed by path and invalidated on mtime or size change, so a
+// refresh only re-reads files that actually moved. That is what makes polling
+// cheap: a session's record and the head of its transcript are both settled
+// long before the session is, and most sessions are not being used right now.
 const describeCache = new Map();
+const recordCache = new Map();
 
-function describeTranscriptCached(file, stat) {
+/** Drops cache entries for files that no longer exist. */
+function prune(cache, seen) {
+  for (const file of cache.keys()) {
+    if (!seen.has(file)) cache.delete(file);
+  }
+}
+
+async function describeTranscriptCached(file, stat) {
   const hit = describeCache.get(file);
   if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) {
     return hit.detail;
   }
-  const detail = describeTranscript(file);
+  const detail = await describeTranscript(file);
   describeCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, detail });
   return detail;
 }
@@ -120,8 +126,8 @@ function describeTranscriptCached(file, stat) {
  * ran in, the git branch, and the first thing the user actually asked, which
  * makes a far better label than a UUID.
  */
-function describeTranscript(file) {
-  const head = readHead(file);
+async function describeTranscript(file) {
+  const head = await readHead(file);
   if (!head) return {};
 
   const result = {};
@@ -160,285 +166,252 @@ function describeTranscript(file) {
   return result;
 }
 
-const CLI_SESSION_ID = /"cliSessionId"\s*:\s*"([0-9a-f-]{36})"/;
-const TITLE = /"title"\s*:\s*"((?:\\.|[^"\\])*)"/;
-const TITLE_SOURCE = /"titleSource"\s*:\s*"([^"]*)"/;
-const ARCHIVED = /"isArchived"\s*:\s*(true|false)/;
-
-// Session records are mostly a large embedded MCP config, so they are read
-// once per mtime rather than on every refresh.
-const recordCache = new Map();
-
 /**
- * Pulls what Claude itself knows about a session out of one of its records.
- * Its own title is far better than anything derivable from the transcript:
- * it is what the sidebar shows, and it is the one the user set when they
- * renamed a session by hand.
+ * What Claude itself knows about a session, from one of its own records.
+ *
+ * Its title is far better than anything derivable from the transcript: it is
+ * what the sidebar shows, and it is the one the user set when they renamed a
+ * session by hand.
+ *
+ * The whole file is parsed. Records used to be small enough that their first
+ * 64 KB was the whole thing; they now run to a few hundred KB each, most of it
+ * an embedded MCP config, and nothing guarantees the fields wanted here stay
+ * near the top. Parsing once per change and keeping only these few fields costs
+ * less than it sounds and cannot silently start missing titles.
  */
-function readSessionRecord(file) {
+async function readRecord(file) {
   let stat;
   try {
-    stat = fs.statSync(file);
+    stat = await fsp.stat(file);
   } catch {
+    recordCache.delete(file);
     return null;
   }
 
   const hit = recordCache.get(file);
   if (hit && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size) return hit.value;
 
-  const head = readHead(file);
   let value = null;
-
-  // The head is the whole file for most records, so parsing is exact when it
-  // works; the regexes are the fallback for the few that are larger.
   try {
-    const parsed = JSON.parse(head);
-    value = {
-      cliSessionId: parsed.cliSessionId || null,
-      title: typeof parsed.title === 'string' ? parsed.title.trim() : '',
-      titleSource: parsed.titleSource || null,
-      archived: parsed.isArchived === true,
-    };
-  } catch {
-    const id = CLI_SESSION_ID.exec(head);
-    if (id) {
-      const title = TITLE.exec(head);
-      const source = TITLE_SOURCE.exec(head);
-      const archived = ARCHIVED.exec(head);
+    const parsed = JSON.parse(await fsp.readFile(file, 'utf8'));
+    if (parsed && typeof parsed === 'object') {
       value = {
-        cliSessionId: id[1],
-        title: title ? title[1].replace(/\\(.)/g, '$1').trim() : '',
-        titleSource: source ? source[1] : null,
-        archived: archived ? archived[1] === 'true' : false,
+        cliSessionId: isSessionId(parsed.cliSessionId) ? parsed.cliSessionId : null,
+        sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : null,
+        title: typeof parsed.title === 'string' ? parsed.title.trim() : '',
+        titleSource: parsed.titleSource || null,
+        archived: parsed.isArchived === true,
+        cwd: typeof parsed.cwd === 'string' ? parsed.cwd : null,
+        lastActivityAt: parsed.lastActivityAt || parsed.createdAt || null,
       };
     }
+  } catch {
+    value = null; // mid-write, or not a record at all
   }
 
-  if (value && !value.cliSessionId) value = null;
   recordCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, value });
   return value;
 }
 
+async function directoriesIn(dir) {
+  try {
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
+    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+/** Where a profile keeps its session records. */
+function recordsRoot(profileId) {
+  return path.join(paths.dataDirectory(profileId), 'claude-code-sessions');
+}
+
 /**
- * Which profiles already hold each transcript, found by reading the
- * `cliSessionId` out of every profile's own session records. A session that no
- * profile holds is the interesting case: it exists on disk but is not in
- * anyone's list, which is exactly what an account switch strands.
- *
- * Only the head of each record is read; the full file is mostly a large
- * embedded MCP config that we have no use for here.
+ * Every session record in every profile: claude-code-sessions/<account>/
+ * <workspace>/<record>.json. `profiles` includes the main install.
  */
-function ownersBySession(profiles) {
+async function scanRecords(profiles) {
+  const found = [];
+  const seen = new Set();
+
+  await Promise.all(
+    (profiles || []).map(async (profile) => {
+      const root = recordsRoot(profile.id);
+      for (const account of await directoriesIn(root)) {
+        for (const workspace of await directoriesIn(path.join(root, account))) {
+          const dir = path.join(root, account, workspace);
+          let files;
+          try {
+            files = await fsp.readdir(dir);
+          } catch {
+            continue;
+          }
+          for (const name of files) {
+            if (!name.endsWith('.json')) continue;
+            const file = path.join(dir, name);
+            seen.add(file);
+            const record = await readRecord(file);
+            if (record) {
+              found.push({ file, profileId: profile.id, profileName: profile.name, record });
+            }
+          }
+        }
+      }
+    })
+  );
+
+  prune(recordCache, seen);
+  return found;
+}
+
+/**
+ * Which profiles already hold each transcript. A session that no profile holds
+ * is the interesting case: it exists on disk but is not in anyone's list, which
+ * is exactly what an account switch strands.
+ */
+function ownersBySession(records) {
   const owners = new Map();
-  const known = new Map(); // cliSessionId -> { title, titleSource, archived }
+  const known = new Map(); // cliSessionId -> record
 
-  const scan = (baseDir, id, label) => {
-    const root = path.join(baseDir, 'claude-code-sessions');
-    let accounts;
-    try {
-      accounts = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      return;
+  for (const { profileId, profileName, record } of records) {
+    if (!record.cliSessionId) continue;
+
+    const list = owners.get(record.cliSessionId) || [];
+    if (!list.some((entry) => entry.id === profileId)) {
+      list.push({ id: profileId, label: profileName });
     }
-    for (const account of accounts) {
-      if (!account.isDirectory()) continue;
-      let workspaces;
-      try {
-        workspaces = fs.readdirSync(path.join(root, account.name), { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const workspace of workspaces) {
-        if (!workspace.isDirectory()) continue;
-        const dir = path.join(root, account.name, workspace.name);
-        let files;
-        try {
-          files = fs.readdirSync(dir);
-        } catch {
-          continue;
-        }
-        for (const file of files) {
-          if (!file.endsWith('.json')) continue;
-          const record = readSessionRecord(path.join(dir, file));
-          if (!record) continue;
+    owners.set(record.cliSessionId, list);
 
-          const list = owners.get(record.cliSessionId) || [];
-          if (!list.some((entry) => entry.id === id)) list.push({ id, label });
-          owners.set(record.cliSessionId, list);
-
-          // Prefer a title the user set themselves over an auto-generated one.
-          const existing = known.get(record.cliSessionId);
-          const better =
-            !existing ||
-            (record.titleSource === 'user' && existing.titleSource !== 'user') ||
-            (!existing.title && record.title);
-          if (better && record.title) known.set(record.cliSessionId, record);
-        }
-      }
-    }
-  };
-
-  scan(mainInstallDirectory(), 'main', 'Main Claude install');
-  for (const profile of profiles || []) {
-    scan(paths.dataDirectory(profile.id), profile.id, profile.name);
+    // Prefer a title the user set themselves over an auto-generated one.
+    const existing = known.get(record.cliSessionId);
+    const better =
+      !existing ||
+      (record.titleSource === 'user' && existing.titleSource !== 'user') ||
+      (!existing.title && record.title);
+    if (better && record.title) known.set(record.cliSessionId, record);
   }
   return { owners, known };
 }
 
-/** The stock Claude Desktop user-data directory. */
-function mainInstallDirectory() {
-  if (process.platform === 'darwin') {
-    return path.join(os.homedir(), 'Library', 'Application Support', 'Claude');
-  }
-  if (process.platform === 'win32') {
-    return path.join(process.env.APPDATA || os.homedir(), 'Claude');
-  }
-  return path.join(os.homedir(), '.config', 'Claude');
-}
-
-/** Every resumable session on this computer, newest first. */
-function listSessions(profiles) {
+/** Every transcript in ~/.claude/projects, or null when there is no store. */
+async function scanTranscripts() {
   const root = projectsRoot();
-  let projectDirs;
+  let projects;
   try {
-    projectDirs = fs.readdirSync(root, { withFileTypes: true });
+    projects = await fsp.readdir(root, { withFileTypes: true });
   } catch {
-    return { available: false, root, sessions: [] };
+    return null;
   }
 
-  const { owners, known } = ownersBySession(profiles);
-  const keepDays = retentionDays();
-  const sessions = [];
-  for (const dir of projectDirs) {
-    if (!dir.isDirectory()) continue;
-    const projectPath = path.join(root, dir.name);
-
-    let entries;
-    try {
-      entries = fs.readdirSync(projectPath, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-      const id = entry.name.slice(0, -'.jsonl'.length);
-      if (!isSessionId(id)) continue; // skip sidechain/aux files
-
-      const file = path.join(projectPath, entry.name);
-      let stat;
-      try {
-        stat = fs.statSync(file);
-      } catch {
-        continue;
-      }
-      if (stat.size === 0) continue;
-
-      const detail = describeTranscriptCached(file, stat);
-      const record = known.get(id);
-      const ageDays = (Date.now() - stat.mtimeMs) / 86400000;
-      sessions.push({
-        id,
-        project: dir.name,
-        cwd: detail.cwd || null,
-        // Claude's own title first: it is what its sidebar shows and what the
-        // user set if they renamed the session themselves.
-        title: (record && record.title) || detail.title || null,
-        titleSource: record ? record.titleSource : null,
-        archived: Boolean(record && record.archived),
-        gitBranch: detail.gitBranch || null,
-        startedAt: detail.startedAt || null,
-        lastActivityAt: stat.mtime.toISOString(),
-        bytes: stat.size,
-        owners: owners.get(id) || [],
-        expiresInDays: Math.max(0, Math.ceil(keepDays - ageDays)),
-      });
-    }
-  }
-
-  sessions.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
-  return { available: true, root, retentionDays: keepDays, sessions };
-}
-
-/** Walks every profile's session records, newest first. */
-function eachRecordFile(profiles, visit) {
-  const roots = [[paths.MAIN_ID, 'Main', mainInstallDirectory()]];
-  for (const profile of profiles || []) {
-    roots.push([profile.id, profile.name, paths.dataDirectory(profile.id)]);
-  }
-
-  for (const [id, label, baseDir] of roots) {
-    const root = path.join(baseDir, 'claude-code-sessions');
-    let accounts;
-    try {
-      accounts = fs.readdirSync(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const account of accounts) {
-      if (!account.isDirectory()) continue;
-      let workspaces;
-      try {
-        workspaces = fs.readdirSync(path.join(root, account.name), { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const workspace of workspaces) {
-        if (!workspace.isDirectory()) continue;
-        const dir = path.join(root, account.name, workspace.name);
-        let files;
+  const seen = new Set();
+  const perProject = await Promise.all(
+    projects
+      .filter((dir) => dir.isDirectory())
+      .map(async (dir) => {
+        const projectPath = path.join(root, dir.name);
+        let entries;
         try {
-          files = fs.readdirSync(dir);
+          entries = await fsp.readdir(projectPath, { withFileTypes: true });
         } catch {
-          continue;
+          return [];
         }
-        for (const file of files) {
-          if (file.endsWith('.json')) visit(path.join(dir, file), id, label);
+
+        const found = [];
+        for (const entry of entries) {
+          if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+          const id = entry.name.slice(0, -'.jsonl'.length);
+          if (!isSessionId(id)) continue; // skip sidechain/aux files
+
+          const file = path.join(projectPath, entry.name);
+          let stat;
+          try {
+            stat = await fsp.stat(file);
+          } catch {
+            continue;
+          }
+          if (stat.size === 0) continue;
+
+          seen.add(file);
+          found.push({
+            id,
+            project: dir.name,
+            stat,
+            detail: await describeTranscriptCached(file, stat),
+          });
         }
-      }
-    }
-  }
+        return found;
+      })
+  );
+
+  prune(describeCache, seen);
+  return perProject.flat();
 }
 
 /**
- * Archived sessions, which Claude offers no way to bring back from its own UI.
- * These are listed from the session records rather than from transcripts,
- * because archiving is recorded there and an archived session may well have
- * outlived its transcript.
+ * Everything the Sessions tab shows, from one pass over the disk: every
+ * resumable session newest first, and every archived one.
+ *
+ * `profiles` is every profile including the main install.
  */
-function listArchived(profiles) {
-  const transcripts = new Set();
-  const { sessions } = listSessions(profiles);
-  for (const session of sessions) transcripts.add(session.id);
+async function listSessions(profiles) {
+  const [transcripts, records, keepDays] = await Promise.all([
+    scanTranscripts(),
+    scanRecords(profiles),
+    retentionDays(),
+  ]);
 
-  const found = [];
-  eachRecordFile(profiles, (file, profileId, profileName) => {
-    let record;
-    try {
-      record = JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch {
-      return;
-    }
-    if (record.isArchived !== true) return;
-    found.push({
+  const { owners, known } = ownersBySession(records);
+  const sessions = (transcripts || []).map(({ id, project, stat, detail }) => {
+    const record = known.get(id);
+    const ageDays = (Date.now() - stat.mtimeMs) / 86400000;
+    return {
+      id,
+      project,
+      cwd: detail.cwd || null,
+      // Claude's own title first: it is what its sidebar shows and what the
+      // user set if they renamed the session themselves.
+      title: (record && record.title) || detail.title || null,
+      titleSource: record ? record.titleSource : null,
+      archived: Boolean(record && record.archived),
+      gitBranch: detail.gitBranch || null,
+      startedAt: detail.startedAt || null,
+      lastActivityAt: stat.mtime.toISOString(),
+      bytes: stat.size,
+      owners: owners.get(id) || [],
+      expiresInDays: Math.max(0, Math.ceil(keepDays - ageDays)),
+    };
+  });
+  sessions.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
+
+  // Archived sessions come from the records rather than the transcripts,
+  // because archiving is recorded there and an archived session may well have
+  // outlived its transcript.
+  const withTranscript = new Set(sessions.map((session) => session.id));
+  const archived = records
+    .filter(({ record }) => record.archived)
+    .map(({ file, profileId, profileName, record }) => ({
       file,
       profileId,
       profileName,
       sessionId: record.cliSessionId || record.sessionId || null,
-      title: (record.title || '').trim() || null,
-      cwd: record.cwd || null,
-      lastActivityAt: record.lastActivityAt || record.createdAt || null,
+      title: record.title || null,
+      cwd: record.cwd,
+      lastActivityAt: record.lastActivityAt,
       // Archiving does not stop the transcript being pruned on its own
       // schedule, so an old archived session can come back as an entry with no
       // conversation left behind it. Saying so beats a silent empty session.
-      hasTranscript: record.cliSessionId
-        ? transcripts.has(record.cliSessionId)
-        : false,
-    });
-  });
+      hasTranscript: Boolean(record.cliSessionId && withTranscript.has(record.cliSessionId)),
+    }));
+  archived.sort((a, b) => String(b.lastActivityAt).localeCompare(String(a.lastActivityAt)));
 
-  found.sort((a, b) => String(b.lastActivityAt).localeCompare(String(a.lastActivityAt)));
-  return found;
+  return {
+    available: transcripts !== null,
+    root: projectsRoot(),
+    retentionDays: keepDays,
+    sessions,
+    archived,
+  };
 }
 
 /**
@@ -446,10 +419,14 @@ function listArchived(profiles) {
  *
  * This is the one place Claudify writes into Claude's storage, so it is kept
  * as narrow as possible: one boolean, on one file, with the original kept
- * beside it. It also refuses while that profile is running, because Claude
- * holds its session list in memory and would write it straight back out.
+ * beside it. Two refusals guard it. It will not run while that profile is
+ * running, because Claude holds its session list in memory and would write it
+ * straight back out. And it will only touch a .json file inside that profile's
+ * own session folder, whatever path it is handed - the caller is the UI, and
+ * "the UI only ever sends sensible paths" is not a guarantee worth relying on
+ * for a write.
  */
-function unarchive(file, { profileRunning }) {
+function unarchive(file, { profileId, profileRunning }) {
   if (profileRunning) {
     return {
       ok: false,
@@ -457,24 +434,34 @@ function unarchive(file, { profileRunning }) {
     };
   }
 
+  const root = path.resolve(recordsRoot(profileId));
+  const target = path.resolve(String(file || ''));
+  if (!target.startsWith(root + path.sep) || !target.endsWith('.json')) {
+    return { ok: false, error: 'That is not a session record of this profile.' };
+  }
+
   let record;
   let raw;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    raw = fs.readFileSync(target, 'utf8');
     record = JSON.parse(raw);
   } catch (error) {
     return { ok: false, error: `Could not read that session record: ${error.message}` };
   }
 
-  if (record.isArchived !== true) {
+  if (!record || record.isArchived !== true) {
     return { ok: false, error: 'That session is not archived.' };
   }
 
   try {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    fs.writeFileSync(`${file}.bak-${stamp}`, raw, 'utf8');
+    fs.writeFileSync(`${target}.bak-${stamp}`, raw, 'utf8');
     record.isArchived = false;
-    fs.writeFileSync(file, JSON.stringify(record, null, 2), 'utf8');
+    // Written beside the record and renamed over it, so a crash mid-write
+    // cannot leave Claude a truncated file to choke on.
+    const temp = `${target}.tmp-${stamp}`;
+    fs.writeFileSync(temp, JSON.stringify(record, null, 2), 'utf8');
+    fs.renameSync(temp, target);
     return { ok: true, title: record.title || null };
   } catch (error) {
     return { ok: false, error: `Could not update that session record: ${error.message}` };
@@ -491,10 +478,8 @@ function resumeURL(sessionId) {
 
 module.exports = {
   projectsRoot,
-  listArchived,
   unarchive,
   retentionDays,
-  mainInstallDirectory,
   isSessionId,
   listSessions,
   resumeURL,

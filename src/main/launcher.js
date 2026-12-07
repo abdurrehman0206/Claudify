@@ -8,8 +8,10 @@ const paths = require('./paths');
 const guard = require('./guard');
 const locator = require('./locator');
 const codeSessions = require('./codeSessions');
+const mcpConfig = require('./mcpConfig');
+const processes = require('./processes');
 
-const USER_DATA_FLAG = '--user-data-dir=';
+const { USER_DATA_FLAG } = processes;
 const VERIFY_DELAY_MS = 20000;
 const OPEN_TIMEOUT_MS = 8000;
 const PID_POLL_ATTEMPTS = 24;
@@ -40,7 +42,7 @@ class Launcher {
     this.unverified = new Set(); // profileId
     this.installation = null;
     this.usage = {};
-    this.usageInFlight = false;
+    this.refreshing = null;
     this.refreshInstallation();
   }
 
@@ -70,23 +72,6 @@ class Launcher {
       unverified: [...this.unverified],
       usage: this.usage,
     };
-  }
-
-  /**
-   * Refreshes memory stats on their own slower cadence. Reading them costs a
-   * process spawn on both platforms, which is far too expensive to repeat at
-   * the rate the rest of the status updates.
-   */
-  async refreshUsage() {
-    if (this.usageInFlight) return;
-    this.usageInFlight = true;
-    try {
-      this.usage = await this.usageByProfile();
-    } catch {
-      /* leave the previous reading in place */
-    } finally {
-      this.usageInFlight = false;
-    }
   }
 
   isRunning(id) {
@@ -125,15 +110,16 @@ class Launcher {
       }
       guard.validateArguments(args);
 
+      const launchedAt = Date.now();
       const started = await this.startInstance(args, dataDir);
       if (!started.ok) return started;
 
-      this.running.set(id, { pid: started.pid, startedAt: Date.now() });
+      this.running.set(id, { pid: started.pid, startedAt: launchedAt });
       this.unverified.delete(id);
       this.store.markLaunched(id);
       // Only Claudify-managed profiles need the isolation check; the main
-      // profile is the default directory and is always already populated.
-      if (!isMain) this.scheduleVerification(id, dataDir);
+      // profile is the default directory by definition.
+      if (!isMain) this.scheduleVerification(id, dataDir, launchedAt);
 
       return { ok: true, pid: started.pid };
     } catch (error) {
@@ -241,40 +227,45 @@ class Launcher {
 
   /** Polls for the live top-level Claude process that owns `dataDir`. */
   async findInstancePid(dataDir) {
-    const wanted = dataDir === null ? null : path.resolve(dataDir);
+    const wanted = dataDir === null ? null : processes.fold(path.resolve(dataDir));
 
     for (let attempt = 0; attempt < PID_POLL_ATTEMPTS; attempt++) {
       if (attempt > 0) {
         await new Promise((resolve) => setTimeout(resolve, PID_POLL_INTERVAL_MS));
       }
-      for (const found of await this.listClaudeMainProcesses()) {
-        const resolved = found.dataDir === null ? null : path.resolve(found.dataDir);
+      for (const found of this.topLevel(await this.snapshot())) {
+        const resolved =
+          found.dataDir === null ? null : processes.fold(path.resolve(found.dataDir));
         if (resolved === wanted && isAlive(found.pid)) return found.pid;
       }
     }
     return null;
   }
 
-  // A working --user-data-dir means Claude starts writing into the profile
-  // folder within seconds. If it stays empty while the process is alive, the
-  // switch was ignored - which is how a future Claude build that closes this
-  // door would first show up. Surfacing it beats silently running two windows
-  // signed in to the same account.
-  scheduleVerification(id, dataDir) {
+  // --user-data-dir is not a documented feature of Claude Desktop, so a future
+  // build could stop honouring it. That would not fail loudly: Claude would
+  // simply start against its default directory, and you would have two windows
+  // signed in to the same account while believing they were separate. This is
+  // the check that turns that into a visible warning.
+  scheduleVerification(id, dataDir, launchedAt) {
     setTimeout(() => {
-      if (!this.isRunning(id)) return;
-      let entries = [];
-      try {
-        entries = fs.readdirSync(dataDir);
-      } catch {
-        entries = [];
-      }
-      if (entries.length === 0) {
-        this.unverified.add(id);
-      } else {
-        this.unverified.delete(id);
-      }
+      this.verify(id, dataDir, launchedAt).catch(() => {});
     }, VERIFY_DELAY_MS).unref?.();
+  }
+
+  async verify(id, dataDir, launchedAt) {
+    if (!this.isRunning(id)) return;
+
+    // Claudify's own writes into the folder prove nothing about Claude.
+    const ownFile = (name) =>
+      name === mcpConfig.FILE_NAME || name.startsWith(`${mcpConfig.FILE_NAME}.bak-`);
+
+    const isolated =
+      processes.helperUsesDirectory(await this.snapshot(), dataDir) ||
+      processes.directoryTouchedSince(dataDir, launchedAt, ownFile);
+
+    if (isolated) this.unverified.delete(id);
+    else this.unverified.add(id);
   }
 
   quit(id) {
@@ -324,6 +315,7 @@ class Launcher {
       guard.validateArguments(args);
 
       const wasRunning = this.isRunning(id);
+      const launchedAt = Date.now();
       const started = await this.startInstance(args, dataDirectory);
       if (!started.ok) return started;
 
@@ -331,8 +323,9 @@ class Launcher {
       // it merely forwarded argv to a running one, the entry already held is
       // the one that owns the profile.
       if (!wasRunning) {
-        this.running.set(id, { pid: started.pid, startedAt: Date.now() });
+        this.running.set(id, { pid: started.pid, startedAt: launchedAt });
         this.store.markLaunched(id);
+        if (dataDirectory) this.scheduleVerification(id, dataDirectory, launchedAt);
       }
       return { ok: true };
     } catch (error) {
@@ -386,243 +379,126 @@ class Launcher {
   }
 
   /**
-   * Keeps the running set honest while Claudify is up, rather than only at
-   * startup. Two things it recovers from: an instance started outside Claudify
-   * (from Terminal, or by Claude relaunching itself, which it does during
-   * startup and after an update - the pid we launched is not always the pid
-   * that survives), and one that has exited. Without this a profile that is
-   * plainly running shows as stopped until Claudify is restarted.
+   * One process listing, used for everything that needs one: which instances
+   * are running, and what each costs.
+   *
+   * Keeping the running set honest matters beyond startup. An instance can be
+   * started outside Claudify (from Terminal, or by Claude relaunching itself,
+   * which it does during startup and after an update - the pid we launched is
+   * not always the pid that survives), and one can exit. Without this a profile
+   * that is plainly running shows as stopped until Claudify is restarted.
+   *
+   * Listing processes costs a spawn - a cheap `ps` on macOS, a far from cheap
+   * PowerShell on Windows - which is why this is one call rather than one per
+   * question, and why the caller slows it down while nobody is looking.
    */
-  async refreshRunning() {
-    this.reconcile();
-    await this.adopt();
+  refresh() {
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = (async () => {
+      const procs = await this.snapshot();
+      this.reconcile();
+      this.adopt(procs);
+      // An empty listing while instances are running means the listing failed,
+      // not that they stopped using memory: keep the previous reading.
+      if (procs.length || this.running.size === 0) {
+        this.usage = processes.usageByOwner(procs, this.context());
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        this.refreshing = null;
+      });
+    return this.refreshing;
   }
 
   // Re-attaches to Claude instances that are already running under a known
   // profile directory, so restarting Claudify does not lose track of them.
-  async adopt() {
+  adopt(procs) {
     if (!this.installation) return;
+    const directories = this.directories();
 
-    const byPath = new Map();
-    for (const profile of this.store.list()) {
-      byPath.set(path.resolve(paths.dataDirectory(profile.id)), profile.id);
-    }
-
-    const found = await this.listClaudeMainProcesses();
-    for (const { pid, dataDir } of found) {
+    for (const { pid, dataDir } of this.topLevel(procs)) {
       // No --user-data-dir means the instance is using the default directory,
       // which is the Claude you already had open. Recognising it is what stops
       // Claudify asking you to sign in again for an account already running.
-      const id = dataDir === null ? paths.MAIN_ID : byPath.get(path.resolve(dataDir));
+      const id =
+        dataDir === null
+          ? paths.MAIN_ID
+          : directories.get(processes.fold(path.resolve(dataDir)));
       if (id && !this.running.has(id)) {
         this.running.set(id, { pid, startedAt: Date.now() });
       }
     }
   }
 
-  /**
-   * Memory and process count per profile.
-   *
-   * Attribution is by --user-data-dir rather than by walking the process tree,
-   * because Chromium passes that switch down to every helper it spawns - even
-   * when the top-level process was launched without it, in which case the
-   * helpers carry the resolved default directory. So the switch identifies the
-   * owner of every process in the tree, which a parent-pid walk would have to
-   * reconstruct and would get wrong whenever a helper is reparented.
-   */
-  async usageByProfile() {
-    const byDirectory = new Map();
-    byDirectory.set(
-      path.resolve(paths.mainClaudeDirectory()).toLowerCase(),
+  /** Every data directory Claudify knows about, folded, to the profile it is. */
+  directories() {
+    const directories = new Map();
+    directories.set(
+      processes.fold(path.resolve(paths.mainClaudeDirectory())),
       paths.MAIN_ID
     );
     for (const profile of this.store.list()) {
-      byDirectory.set(
-        path.resolve(paths.dataDirectory(profile.id)).toLowerCase(),
+      directories.set(
+        processes.fold(path.resolve(paths.dataDirectory(profile.id))),
         profile.id
       );
     }
+    return directories;
+  }
 
-    const usage = {};
-    for (const { dataDir, memoryBytes } of await this.processStats()) {
-      // No switch at all means the top-level process of the default install.
-      const id = dataDir === null
-        ? paths.MAIN_ID
-        : byDirectory.get(path.resolve(dataDir).toLowerCase());
-      if (!id) continue;
-      if (!usage[id]) usage[id] = { processes: 0, memoryBytes: 0 };
-      usage[id].processes += 1;
-      usage[id].memoryBytes += memoryBytes;
-    }
-    return usage;
+  context() {
+    return {
+      directories: this.directories(),
+      mainId: paths.MAIN_ID,
+      installation: this.installation,
+      platform: process.platform,
+      scope: processes.installScope(this.installation, process.platform),
+    };
+  }
+
+  topLevel(procs) {
+    return processes.topLevelProcesses(procs, this.installation, process.platform);
   }
 
   /**
-   * The directory every Claude process lives under. Matching on this rather
-   * than on the main executable is what makes the memory figure honest: an
-   * Electron app spends almost all of its memory in helper processes, and on
-   * macOS those are separate binaries under Contents/Frameworks, not the
-   * executable itself. Filtering by the executable counted the main process
-   * alone and reported a few hundred MB for an app actually using many GB.
+   * Every process that belongs to Claude: the install itself, and anything
+   * running out of a profile folder (which is where Claude Code lives).
    */
-  installScope() {
-    if (!this.installation) return null;
+  async snapshot() {
+    const context = this.context();
+    if (!context.scope) return [];
 
-    let root;
+    let procs = [];
     if (process.platform === 'darwin') {
-      // The .app bundle, which contains both Contents/MacOS and the helpers.
-      const bundle = this.installation.displayPath || '';
-      root = bundle.endsWith('.app')
-        ? bundle
-        : path.dirname(path.dirname(this.installation.executable));
-    } else {
-      // On Windows the helpers share the executable's folder, and bundled
-      // services such as cowork-svc sit just below it.
-      root = path.dirname(this.installation.executable);
-    }
-
-    // Trailing separator so a sibling like "Claude.app2" cannot match.
-    return root.endsWith(path.sep) ? root : root + path.sep;
-  }
-
-  /** Every Claude process with its resident memory and owning directory. */
-  async processStats() {
-    const stats = [];
-    const scope = this.installScope();
-    if (!scope) return stats;
-
-    if (process.platform === 'darwin') {
-      const output = await execFileAsync('/bin/ps', ['-axo', 'pid=,rss=,command=']);
-      for (const line of output.split('\n')) {
-        const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
-        if (!match) continue;
-        const command = match[3];
-        if (!command.startsWith(scope)) continue;
-        stats.push({
-          pid: Number(match[1]),
-          memoryBytes: Number(match[2]) * 1024, // ps reports RSS in KB
-          dataDir: command.includes(USER_DATA_FLAG) ? extractDataDir(command) : null,
-        });
-      }
-      return stats;
-    }
-
-    if (process.platform === 'win32') {
-      // The scope goes through the environment so a path with spaces or
-      // brackets cannot break the script or be read as a wildcard.
-      const output = await execFileAsync(
-        'powershell',
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($env:CLAUDIFY_SCOPE) } | Select-Object ProcessId,WorkingSetSize,CommandLine | ConvertTo-Json -Compress',
-        ],
-        { env: { ...process.env, CLAUDIFY_SCOPE: scope } }
+      procs = processes.parsePs(
+        await execFileAsync('/bin/ps', ['-axww', '-o', 'pid=,rss=,command='])
       );
-      if (!output.trim()) return stats;
-      let parsed;
-      try {
-        parsed = JSON.parse(output);
-      } catch {
-        return stats;
-      }
-      for (const row of Array.isArray(parsed) ? parsed : [parsed]) {
-        if (!row) continue;
-        stats.push({
-          pid: Number(row.ProcessId),
-          memoryBytes: Number(row.WorkingSetSize) || 0,
-          dataDir:
-            row.CommandLine && row.CommandLine.includes(USER_DATA_FLAG)
-              ? extractDataDir(row.CommandLine)
-              : null,
-        });
-      }
+    } else if (process.platform === 'win32') {
+      // The roots go through the environment so a path with spaces or brackets
+      // cannot break the script or be read as a wildcard. "|" cannot appear in
+      // a Windows path, so it is a safe separator.
+      const roots = [
+        context.scope,
+        paths.profilesRoot() + path.sep,
+        paths.mainClaudeDirectory() + path.sep,
+      ];
+      procs = processes.parseWindowsProcesses(
+        await execFileAsync(
+          'powershell',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            "$roots = $env:CLAUDIFY_ROOTS -split '\\|'; Get-CimInstance Win32_Process | Where-Object { $p = $_.ExecutablePath; $p -and ($roots | Where-Object { $p.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) }) } | Select-Object ProcessId,WorkingSetSize,ExecutablePath,CommandLine | ConvertTo-Json -Compress",
+          ],
+          { env: { ...process.env, CLAUDIFY_ROOTS: roots.join('|') } }
+        )
+      );
     }
 
-    return stats;
-  }
-
-  // Returns only the top-level Claude processes: helper processes (renderer,
-  // gpu, utility) carry --type=, the main process does not.
-  async listClaudeMainProcesses() {
-    const results = [];
-
-    if (process.platform === 'darwin') {
-      const executable = this.installation ? this.installation.executable : null;
-      const output = await execFileAsync('/bin/ps', ['-axww', '-o', 'pid=,command=']);
-      for (const line of output.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const match = trimmed.match(/^(\d+)\s+(.*)$/);
-        if (!match) continue;
-        const command = match[2];
-        // Without the flag to key on, identify Claude by its executable path.
-        if (executable && !command.startsWith(executable)) continue;
-        if (command.includes('--type=')) continue;
-        results.push({
-          pid: Number(match[1]),
-          dataDir: command.includes(USER_DATA_FLAG) ? extractDataDir(command) : null,
-        });
-      }
-      return results;
-    }
-
-    if (process.platform === 'win32') {
-      const output = await execFileAsync('powershell', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        "Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
-      ]);
-      if (!output.trim()) return results;
-      let parsed;
-      try {
-        parsed = JSON.parse(output);
-      } catch {
-        return results;
-      }
-      const rows = Array.isArray(parsed) ? parsed : [parsed];
-      for (const row of rows) {
-        const cmd = row && row.CommandLine;
-        if (!cmd) continue;
-        if (cmd.includes('--type=')) continue;
-        results.push({
-          pid: Number(row.ProcessId),
-          dataDir: cmd.includes(USER_DATA_FLAG) ? extractDataDir(cmd) : null,
-        });
-      }
-    }
-
-    return results;
+    return procs.filter((proc) => processes.isRelevant(proc, context));
   }
 }
 
-// Pulls the value out of --user-data-dir=... . Three shapes have to work,
-// because a profile path contains spaces whenever the account name does:
-//   "--user-data-dir=C:\Users\A B\..."   whole argument quoted (Windows)
-//   --user-data-dir="/Users/a b/..."     value quoted
-//   --user-data-dir=/Users/a b/...       bare, runs to the next switch
-function extractDataDir(commandLine) {
-  const index = commandLine.indexOf(USER_DATA_FLAG);
-  if (index === -1) return null;
-
-  const argumentIsQuoted = index > 0 && commandLine[index - 1] === '"';
-  let rest = commandLine.slice(index + USER_DATA_FLAG.length);
-
-  if (argumentIsQuoted) {
-    const end = rest.indexOf('"');
-    return (end === -1 ? rest : rest.slice(0, end)).trim() || null;
-  }
-
-  if (rest.startsWith('"')) {
-    const end = rest.indexOf('"', 1);
-    return end === -1 ? null : rest.slice(1, end);
-  }
-
-  const nextSwitch = rest.search(/\s+--/);
-  if (nextSwitch !== -1) rest = rest.slice(0, nextSwitch);
-  return rest.trim() || null;
-}
-
-module.exports = { Launcher, isAlive, extractDataDir };
+module.exports = { Launcher, isAlive };

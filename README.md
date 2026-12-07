@@ -33,16 +33,26 @@ switch that relocates everything session-related. Two facts make this usable:
    OS keystore, but the ciphertext sits in the profile folder — so separate
    folders mean separate sessions.
 
-Claudify launches Claude's executable directly with that switch. It does **not**
-go through LaunchServices or the Windows shell, because those drop or mangle
-command-line arguments.
+How the switch gets there differs by platform:
+
+- **Windows** — Claudify spawns Claude's executable directly, so the switch
+  arrives verbatim rather than through the shell.
+- **macOS** — the launch goes through LaunchServices (`open -n -a Claude.app
+  --args --user-data-dir=…`). macOS decides file access — Documents, Desktop,
+  Downloads — against a process's *responsible* process, which a child inherits
+  from whatever spawned it. Spawned directly, every instance asked for access
+  under Claudify's identity instead of Claude's, and a Code session under
+  `~/Documents` failed with "macOS blocked Claude Code from reading this
+  folder". Opened through LaunchServices, each instance is responsible for
+  itself, exactly as if it had been started from the Dock.
 
 ### What Claudify deliberately does not do
 
 - **It never touches the Claude app.** No copying the bundle, no editing
   `Info.plist`, no re-signing, no patching. Claude's code signature and its
   auto-updates keep working exactly as before.
-- **It never passes anything but `--user-data-dir`.** Claude refuses to start if
+- **It never passes anything but `--user-data-dir`** (plus, when handing over a
+  session, Claude's own `claude://resume` link). Claude refuses to start if
   its command line contains any of a set of debugging or network-override
   switches. Claudify keeps that list and validates every launch against it, so a
   bug here can't produce a command line Claude rejects — or one that weakens it.
@@ -51,12 +61,25 @@ command-line arguments.
 - **It strips its own runtime from the child environment.** Launching an
   Electron app from an Electron app would otherwise leak `NODE_OPTIONS` and
   `ELECTRON_RUN_AS_NODE` into Claude and break it.
+- **It does not trust its own UI with these promises.** Every id and path the
+  window sends is checked in the main process before it reaches the disk: a
+  profile's folder must sit inside Claudify's profiles folder, the existing
+  Claude install is refused as the target of any write, and the one file
+  Claudify edits in Claude's storage must be inside that profile's own session
+  folder.
 
 ### The isolation check
 
-Twenty seconds after a launch, Claudify checks that Claude actually wrote into
-the profile folder. If the folder is still empty while the process is alive, the
-switch was ignored, and the profile is flagged in the UI.
+Twenty seconds after a launch, Claudify checks that the instance is really
+using the profile folder it was given. Chromium hands every helper process the
+user-data directory it *actually resolved*, so the check reads the process list
+and looks for one of Claude's helpers running against that folder. If none is,
+and Claude has written nothing into the folder since the launch either, the
+switch was ignored and the profile is flagged in the UI.
+
+"Is the folder non-empty" is not enough, which is what this check used to ask:
+a profile folder is non-empty on every launch after the first, and from the
+very first one if an MCP config was copied in.
 
 This exists because the mechanism is unsupported. If a future Claude build stops
 honouring `--user-data-dir`, you will see a warning instead of silently running
@@ -67,7 +90,8 @@ two windows signed in to the same account.
 ## Install
 
 Grab the build for your platform from the
-[Releases page](../../releases/latest).
+[Releases page](../../releases/latest). Claudify is built on Electron 45, which
+no longer supports macOS 12 or earlier.
 
 | Platform | Download | Notes |
 |---|---|---|
@@ -104,12 +128,22 @@ then *Run anyway*.
 
 ## Build from source
 
-You need [Node.js](https://nodejs.org) 18 or newer.
+You need [Node.js](https://nodejs.org) 22.12 or newer.
 
 ```bash
 npm install
 npm start
 ```
+
+```bash
+npm test       # node --test, against a throwaway directory
+npm run lint   # eslint
+```
+
+The tests never touch your real Claude data: they point Claudify's data folder,
+the "existing Claude install" and the transcript store at a temporary directory
+and stub Electron out, so they run under plain Node with no display. Both run
+in CI on every pull request, on macOS and Windows.
 
 That runs it directly. To produce installers:
 
@@ -148,8 +182,20 @@ guarantee structural rather than a check someone can forget.
 
 ## Notes and limits
 
-**Each profile is a full Claude instance.** Expect a few hundred MB of RAM each.
-Three or four at once is comfortable; a dozen is not.
+**Each profile is a full Claude instance.** Expect several hundred MB of RAM
+for an idle one and a few GB for one with Claude Code sessions open. The figure
+on each card counts everything that instance runs — its helpers, and the Claude
+Code processes it starts, which run from inside the profile folder rather than
+from `Claude.app` and are usually the largest part. Three or four at once is
+comfortable; a dozen is not.
+
+**Each profile is also a full Claude data directory.** A fresh one is small, but
+a profile that has used Cowork holds its own copy of the VM image, which alone
+runs past 10 GB. The size is shown on each card, and hovering it says how much
+is the VM image and how much is cache. *Clear cache* in a profile's menu moves
+its browser caches — the folders Chromium rebuilds on demand, and nothing else
+— to the Trash; it is refused while the profile is running and is never offered
+for your existing Claude install. Claudify does not touch the VM image.
 
 **MCP servers are per profile — but Claudify can copy them for you.** Claude
 reads `claude_desktop_config.json` from inside the user-data directory, so a new
@@ -229,15 +275,20 @@ accounts actioned.
 ```
 src/
   main/
-    main.js       Electron entry, window, tray, IPC
-    launcher.js   spawns Claude, tracks instances, isolation check
-    locator.js    finds Claude on macOS and Windows
-    guard.js      refused-switch list, path and environment validation
-    store.js      profiles.json, Trash-based deletion
-    paths.js      every path Claudify owns
-    icon.js       tray/app icons, drawn at runtime
-  preload/        the narrow bridge exposed to the UI
-  renderer/       the interface
+    main.js          Electron entry, window, tray, IPC, polling
+    launcher.js      starts Claude, tracks instances, isolation check
+    processes.js     which process belongs to which profile (pure, tested)
+    locator.js       finds Claude on macOS and Windows
+    guard.js         refused-switch list, path and environment validation
+    store.js         profiles.json, Trash-based deletion
+    paths.js         every path Claudify owns
+    mcpConfig.js     copying claude_desktop_config.json between profiles
+    codeSessions.js  the Sessions tab: transcripts, owners, archived
+    diskUsage.js     profile size, and which folders count as cache
+    icon.js          tray/app icons, drawn at runtime
+  preload/           the narrow bridge exposed to the UI
+  renderer/          the interface
+test/                node --test suites, sandboxed
 ```
 
 ### Where things live
@@ -255,12 +306,13 @@ src/
 Claudify looks in `/Applications` and `~/Applications` on macOS, and at both the
 standard installer location and the Store (MSIX) package on Windows.
 
-**A profile is flagged "did not write into this profile folder."** Claude
+**A profile is flagged "Claude is not using this profile folder."** Claude
 started but ignored the switch. Check whether Claude updated recently, and open
 an issue — that is the signal the mechanism has changed.
 
 **Profiles show as not running when they are.** Claudify re-attaches to running
-instances by reading their command lines at startup. If that fails, the instance
+instances by reading their command lines — every five seconds while its window
+is open, every thirty while it is only in the tray. If that fails, the instance
 still works; Claudify just won't show it as running until you relaunch it from
 here.
 

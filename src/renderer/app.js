@@ -20,6 +20,12 @@ let deleteTarget = null;
 let openMenuId = null;
 let dismissedError = null;
 let mcpTarget = null;
+let notice = null; // a one-off confirmation, shown until dismissed
+
+// Size on disk per profile id. Asked for separately from the pushed state:
+// measuring a profile means walking tens of thousands of files, which has no
+// business riding along with a status update every few seconds.
+const disk = {};
 
 // ------------------------------------------------------------- utilities
 
@@ -113,6 +119,24 @@ function renderBanners() {
     host.appendChild(banner);
   }
 
+  if (notice) {
+    const banner = document.createElement('div');
+    banner.className = 'banner info';
+    banner.appendChild(svg(ICON.check));
+    const body = document.createElement('div');
+    body.className = 'banner-body';
+    body.textContent = notice;
+    banner.appendChild(body);
+    const close = document.createElement('button');
+    close.textContent = 'Dismiss';
+    close.addEventListener('click', () => {
+      notice = null;
+      renderBanners();
+    });
+    banner.appendChild(close);
+    host.appendChild(banner);
+  }
+
   if (state.loadError && state.loadError !== dismissedError) {
     const banner = document.createElement('div');
     banner.className = 'banner error';
@@ -137,6 +161,60 @@ function showError(message) {
   state.loadError = message;
   dismissedError = null;
   renderBanners();
+}
+
+function showNotice(message) {
+  notice = message || null;
+  renderBanners();
+}
+
+// ------------------------------------------------------------ disk usage
+
+function listIsFree() {
+  return (
+    activeTab === 'profiles' &&
+    !openMenuId &&
+    $('editor-backdrop').classList.contains('hidden')
+  );
+}
+
+async function loadDiskUsage(id, fresh = false) {
+  const result = await api.diskUsage({ id, fresh });
+  if (!result || typeof result.totalBytes !== 'number') return;
+  const previous = disk[id];
+  disk[id] = result;
+  // Do not yank the list out from under an open menu for a number.
+  if ((!previous || previous.totalBytes !== result.totalBytes) && listIsFree()) {
+    renderList();
+  }
+}
+
+function loadAllDiskUsage() {
+  for (const profile of state.profiles) loadDiskUsage(profile.id);
+}
+
+/** Where the space went, for the two parts that are worth naming. */
+function diskBreakdown(size) {
+  const worthNaming = 1024 * 1024; // an empty folder is not a VM image
+  const parts = [];
+  if (size.vmBytes >= worthNaming) parts.push(`Cowork VM image ${formatBytes(size.vmBytes)}`);
+  if (size.cacheBytes >= worthNaming) parts.push(`cache ${formatBytes(size.cacheBytes)}`);
+  return parts.join(' · ');
+}
+
+async function clearCache(profile) {
+  const result = await api.clearCache(profile.id);
+  if (!result || result.error) {
+    showError((result && result.error) || 'Could not clear the cache.');
+    return;
+  }
+  if (result.usage) disk[profile.id] = result.usage;
+  showNotice(
+    result.movedBytes
+      ? `Moved ${formatBytes(result.movedBytes)} of ${profile.name}'s cache to the Trash. Empty the Trash to get the space back.`
+      : `${profile.name} had no cache to clear.`
+  );
+  renderList();
 }
 
 // ----------------------------------------------------------------- cards
@@ -178,19 +256,27 @@ function buildCard(profile) {
 
   const meta = document.createElement('div');
   meta.className = 'card-meta';
+  const bits = [];
   if (running) {
     const usage = (state.usage || {})[profile.id];
-    const bits = ['Running'];
+    bits.push('Running');
     // Each instance is a full Claude, so what it costs is worth seeing before
     // you decide to keep a fourth one open.
     if (usage && usage.memoryBytes) {
-      bits.push(formatBytes(usage.memoryBytes));
+      bits.push(`${formatBytes(usage.memoryBytes)} memory`);
       bits.push(`${usage.processes} process${usage.processes === 1 ? '' : 'es'}`);
     }
-    meta.textContent = bits.join(' · ');
   } else {
-    meta.textContent = relativeTime(profile.lastLaunchedAt);
+    bits.push(relativeTime(profile.lastLaunchedAt));
   }
+  // A profile is a whole Claude data directory, and nothing else on the card
+  // hints that one can run past 10 GB.
+  const size = disk[profile.id];
+  if (size && size.totalBytes >= 1024 * 1024) {
+    bits.push(`${formatBytes(size.totalBytes)} on disk`);
+    meta.title = diskBreakdown(size);
+  }
+  meta.textContent = bits.join(' · ');
   body.appendChild(meta);
 
   if (unverified) {
@@ -199,7 +285,7 @@ function buildCard(profile) {
     warn.appendChild(svg(ICON.warning, 13));
     const text = document.createElement('span');
     text.textContent =
-      'Claude did not write into this profile folder. It may be sharing the default session.';
+      'Claude is not using this profile folder. It may be sharing the default session.';
     warn.appendChild(text);
     body.appendChild(warn);
   }
@@ -264,10 +350,12 @@ function buildMenu(profile) {
   menu.className = 'menu';
   menu.addEventListener('click', (event) => event.stopPropagation());
 
-  const item = (label, handler, destructive = false) => {
+  const item = (label, handler, { destructive = false, disabled = false, title = '' } = {}) => {
     const button = document.createElement('button');
     button.textContent = label;
     if (destructive) button.className = 'destructive';
+    button.disabled = disabled;
+    if (title) button.title = title;
     button.addEventListener('click', () => {
       openMenuId = null;
       handler();
@@ -284,8 +372,23 @@ function buildMenu(profile) {
   // on anything Claudify created, so neither is offered.
   if (profile.kind !== 'main') {
     item('Copy MCP config from…', () => openMcpDialog(profile));
+
+    // Only the caches Chromium rebuilds on its own, and only to the Trash.
+    const running = Boolean(state.running[profile.id]);
+    const cacheBytes = (disk[profile.id] || {}).cacheBytes || 0;
+    item(
+      cacheBytes ? `Clear cache (${formatBytes(cacheBytes)})` : 'Clear cache',
+      () => clearCache(profile),
+      {
+        disabled: running || !cacheBytes,
+        title: running
+          ? 'Quit this profile first — Claude is using its cache.'
+          : 'Moves this profile\'s browser caches to the Trash. Sign-in and settings are untouched.',
+      }
+    );
+
     menu.appendChild(document.createElement('hr'));
-    item('Delete profile…', () => confirmDelete(profile), true);
+    item('Delete profile…', () => confirmDelete(profile), { destructive: true });
   }
 
   wrap.appendChild(menu);
@@ -318,7 +421,7 @@ function renderSubtitle() {
   const total = Object.entries(state.usage || {})
     .filter(([id]) => state.running[id])
     .reduce((sum, [, usage]) => sum + (usage.memoryBytes || 0), 0);
-  if (total) parts.push(formatBytes(total));
+  if (total) parts.push(`${formatBytes(total)} memory`);
 
   $('subtitle').textContent = parts.length
     ? parts.join(' · ')
@@ -345,6 +448,7 @@ const collapsedGroups = new Set();
 let sessionTimer = null;
 let archivedSessions = [];
 let retention = 30;
+let sessionsFingerprint = null;
 
 function switchTab(name) {
   activeTab = name;
@@ -371,15 +475,30 @@ async function loadSessions() {
 
   if (!result || result.available === false) {
     sessions = [];
+    archivedSessions = [];
+    sessionsFingerprint = null;
+    renderSessions();
     $('sessions-status').textContent =
       'No Claude Code transcript store found on this computer yet.';
-    renderSessions();
     return;
   }
 
+  // The list is rebuilt from scratch, which resets scroll position and any
+  // hover. Nearly every poll finds nothing new, so those are not rendered.
+  // What else the rows depend on is folded in: which profiles are running
+  // (Restore is refused while one is), and the minute, so "5 minutes ago" does
+  // not sit there for an hour.
+  const fingerprint = [
+    JSON.stringify(result),
+    Object.keys(state.running || {}).join(),
+    Math.floor(Date.now() / 60000),
+  ].join('|');
+  if (fingerprint === sessionsFingerprint) return;
+  sessionsFingerprint = fingerprint;
+
   sessions = result.sessions || [];
   retention = result.retentionDays || 30;
-  archivedSessions = (await api.listArchived()) || [];
+  archivedSessions = result.archived || [];
   renderSessions();
 }
 
@@ -1214,6 +1333,7 @@ async function refresh() {
   const next = await api.getState();
   state = { ...state, ...next };
   render();
+  loadAllDiskUsage();
 }
 
 function wire() {
@@ -1329,14 +1449,28 @@ function wire() {
   }
 
   api.onState((next) => {
-    const editing = !$('editor-backdrop').classList.contains('hidden');
+    const before = state.profiles.map((profile) => profile.id).join();
+    const wasRunning = state.running || {};
     state = { ...state, ...next };
     // Do not yank the list out from under an open menu or dialog.
     renderBanners();
     renderSubtitle();
-    if (!editing && !openMenuId && activeTab === 'profiles') renderList();
+    if (listIsFree()) renderList();
     if (!$('settings-backdrop').classList.contains('hidden')) renderSettings();
+    if (before !== state.profiles.map((profile) => profile.id).join()) loadAllDiskUsage();
+    // A profile that just stopped is the one whose size has moved, and the one
+    // whose cache can now be cleared - so measure it again rather than show a
+    // figure from before it ran.
+    for (const profile of state.profiles) {
+      if (wasRunning[profile.id] && !state.running[profile.id]) {
+        loadDiskUsage(profile.id, true);
+      }
+    }
   });
+
+  // Sizes drift while Claude runs. The main process remembers a measurement
+  // for a few minutes, so asking again on focus is cheap when it is recent.
+  window.addEventListener('focus', loadAllDiskUsage);
 }
 
 wire();

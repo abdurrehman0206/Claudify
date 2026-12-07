@@ -200,33 +200,6 @@ class Store {
     return { ok: true };
   }
 
-  diskUsage(id) {
-    const dir = paths.dataDirectory(id);
-    let total = 0;
-    const walk = (current) => {
-      let entries;
-      try {
-        entries = fs.readdirSync(current, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        const full = `${current}/${entry.name}`;
-        if (entry.isDirectory()) {
-          walk(full);
-        } else if (entry.isFile()) {
-          try {
-            total += fs.statSync(full).size;
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-    };
-    walk(dir);
-    return total;
-  }
-
   setClaudePath(value) {
     this.settings.claudePath = value || null;
     this.saveSettings();

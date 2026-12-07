@@ -17,6 +17,8 @@ const paths = require('./paths');
 const locator = require('./locator');
 const mcpConfig = require('./mcpConfig');
 const codeSessions = require('./codeSessions');
+const diskUsage = require('./diskUsage');
+const guard = require('./guard');
 const icon = require('./icon');
 const { Store, COLORS } = require('./store');
 const { Launcher } = require('./launcher');
@@ -26,7 +28,17 @@ let launcher = null;
 let mainWindow = null;
 let tray = null;
 let statusTimer = null;
-let usageTimer = null;
+let refreshTimer = null;
+let lastPushed = null;
+let lastTraySignature = null;
+
+// How often the process list is read. It costs a process spawn - a cheap `ps`
+// on macOS, a PowerShell start on Windows - so it runs at full rate only while
+// the window is there to show the result, and just often enough to keep the
+// tray menu's running markers believable otherwise.
+const REFRESH_VISIBLE_MS = 5000;
+const REFRESH_HIDDEN_MS = 30000;
+const DISK_USAGE_TTL_MS = 5 * 60 * 1000;
 
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) {
@@ -62,6 +74,10 @@ function createWindow() {
 
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   mainWindow.once('ready-to-show', () => mainWindow.show());
+  // Coming back to the window should not mean looking at figures up to half a
+  // minute old while the slow clock comes round.
+  mainWindow.on('show', () => scheduleRefresh(0));
+  mainWindow.on('restore', () => scheduleRefresh(0));
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -138,17 +154,97 @@ function currentState() {
   };
 }
 
+// Sends state to the window and rebuilds the tray menu, but only when either
+// actually changed. This is called on a short timer so that an instance
+// quitting shows up promptly; nearly every one of those ticks has nothing to
+// report, and rebuilding a menu the user may have open is not free of
+// side-effects.
 function pushState() {
+  const next = currentState();
+
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('state', currentState());
-  }
-  if (tray) {
-    try {
-      tray.setContextMenu(buildTrayMenu());
-    } catch {
-      /* ignore */
+    const serialised = JSON.stringify(next);
+    if (serialised !== lastPushed) {
+      lastPushed = serialised;
+      mainWindow.webContents.send('state', next);
     }
   }
+
+  if (tray) {
+    const signature = JSON.stringify(
+      next.profiles.map((profile) => [profile.id, profile.name, Boolean(next.running[profile.id])])
+    );
+    if (signature !== lastTraySignature) {
+      lastTraySignature = signature;
+      try {
+        tray.setContextMenu(buildTrayMenu());
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function windowIsVisible() {
+  return Boolean(
+    mainWindow &&
+      !mainWindow.isDestroyed() &&
+      mainWindow.isVisible() &&
+      !mainWindow.isMinimized()
+  );
+}
+
+function scheduleRefresh(delay) {
+  if (!launcher) return;
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(async () => {
+    refreshTimer = null;
+    await launcher.refresh();
+    pushState();
+    scheduleRefresh(windowIsVisible() ? REFRESH_VISIBLE_MS : REFRESH_HIDDEN_MS);
+  }, delay);
+}
+
+// ------------------------------------------------------------- validation
+
+// Every id the UI sends is checked here before it reaches the filesystem. The
+// UI does only send ids it was given - but a path built from an unchecked id
+// is a path anywhere on disk, and the promises Claudify makes about what it
+// will and will not touch should not depend on the UI staying well behaved.
+
+function knownProfile(id) {
+  const profile = typeof id === 'string' ? store.get(id) : null;
+  if (!profile) throw new Error('That profile no longer exists.');
+  return profile;
+}
+
+/** A profile Claudify created - so never the existing Claude install. */
+function ownedProfile(id) {
+  if (paths.isMain(id)) {
+    throw new Error(
+      'That is your existing Claude install, not a profile Claudify created.'
+    );
+  }
+  const profile = knownProfile(id);
+  guard.validateDataDirectory(paths.dataDirectory(profile.id));
+  return profile;
+}
+
+// -------------------------------------------------------------- disk usage
+
+const diskUsageCache = new Map(); // profileId -> { at, value, pending }
+
+function measureProfile(id, { fresh = false } = {}) {
+  const hit = diskUsageCache.get(id);
+  if (hit && hit.pending) return hit.pending;
+  if (hit && !fresh && Date.now() - hit.at < DISK_USAGE_TTL_MS) return hit.value;
+
+  const pending = diskUsage.measure(paths.dataDirectory(id)).then((value) => {
+    diskUsageCache.set(id, { at: Date.now(), value });
+    return value;
+  });
+  diskUsageCache.set(id, { ...(hit || {}), pending });
+  return pending;
 }
 
 // -------------------------------------------------------------------- IPC
@@ -170,6 +266,9 @@ function registerIPC() {
 
   handle('profile:add', (_event, payload) => {
     const options = payload || {};
+    // Checked before the profile is created, so a bad source cannot leave a
+    // half-made profile behind.
+    if (options.copyMcpFrom) knownProfile(options.copyMcpFrom);
     const profile = store.add(options);
 
     // A brand-new profile starts with no MCP servers, because Claude reads them
@@ -188,21 +287,24 @@ function registerIPC() {
   // Claude Code transcripts live in ~/.claude/projects, outside the user-data
   // directory, so every profile already sees the same store. Listing is
   // read-only; handing one to a profile goes through Claude's own deep link.
-  handle('sessions:list', () => codeSessions.listSessions(store.list()));
+  handle('sessions:list', () => codeSessions.listSessions(store.allProfiles()));
 
-  handle('sessions:archived', () => codeSessions.listArchived(store.list()));
-
-  // The one write into Claude's own storage: clearing an archive flag it
-  // offers no way to clear itself. Refused while that profile runs.
-  handle('sessions:unarchive', (_event, { file, profileId }) => {
+  // The one write into Claude's own storage: clearing an archive flag.
+  // Refused while that profile runs, and confined to its session folder.
+  handle('sessions:unarchive', (_event, payload) => {
+    const { file, profileId } = payload || {};
+    knownProfile(profileId);
     const result = codeSessions.unarchive(file, {
+      profileId,
       profileRunning: launcher.isRunning(profileId),
     });
     pushState();
     return result;
   });
 
-  handle('sessions:open', async (_event, { profileId, sessionId }) => {
+  handle('sessions:open', async (_event, payload) => {
+    const { profileId, sessionId } = payload || {};
+    knownProfile(profileId);
     const result = await launcher.openSession(profileId, sessionId);
     pushState();
     return result;
@@ -212,13 +314,18 @@ function registerIPC() {
     mcpConfig.listSources(store.list(), excludeProfileId)
   );
 
-  handle('mcp:copy', (_event, { profileId, sourceId }) => {
+  handle('mcp:copy', (_event, payload) => {
+    const { profileId, sourceId } = payload || {};
+    ownedProfile(profileId);
+    knownProfile(sourceId);
     const result = mcpConfig.copyInto(profileId, sourceId);
     pushState();
     return result;
   });
 
-  handle('profile:update', (_event, { id, name, color }) => {
+  handle('profile:update', (_event, payload) => {
+    const { id, name, color } = payload || {};
+    knownProfile(id);
     store.update(id, { name, color });
     pushState();
     return { ok: true };
@@ -227,6 +334,7 @@ function registerIPC() {
   handle('profile:remove', async (_event, id) => {
     await launcher.quitAndWait(id);
     const result = await store.remove(id);
+    diskUsageCache.delete(id);
     pushState();
     return result;
   });
@@ -246,6 +354,7 @@ function registerIPC() {
   });
 
   handle('profile:reveal', (_event, id) => {
+    knownProfile(id);
     const dir = paths.dataDirectory(id);
     fs.mkdirSync(dir, { recursive: true });
     shell.openPath(dir);
@@ -256,6 +365,7 @@ function registerIPC() {
   // it from inside the user-data directory. Create an empty one on demand so
   // there is always something to open.
   handle('profile:openMcpConfig', (_event, id) => {
+    knownProfile(id);
     const dir = paths.dataDirectory(id);
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'claude_desktop_config.json');
@@ -266,7 +376,35 @@ function registerIPC() {
     return { ok: true };
   });
 
-  handle('profile:usage', (_event, id) => store.diskUsage(id));
+  // Measuring walks tens of thousands of files, so it is asynchronous, shared
+  // between concurrent callers, and remembered for a few minutes.
+  handle('profile:usage', (_event, payload) => {
+    const { id, fresh } = payload || {};
+    knownProfile(id);
+    return measureProfile(id, { fresh: Boolean(fresh) });
+  });
+
+  // Moves a stopped profile's Chromium caches to the Trash. Only ever a
+  // profile Claudify created, only ever the fixed list of cache folders, and
+  // to the Trash rather than deleted - the same rule as removing a profile.
+  handle('profile:clearCache', async (_event, id) => {
+    ownedProfile(id);
+    if (launcher.isRunning(id)) {
+      return { ok: false, error: 'Quit that profile first. Claude is using its cache.' };
+    }
+
+    const directory = guard.validateDataDirectory(paths.dataDirectory(id));
+    const before = await measureProfile(id, { fresh: true });
+    for (const cache of await diskUsage.cacheDirectories(directory)) {
+      await shell.trashItem(cache);
+    }
+    const after = await measureProfile(id, { fresh: true });
+    return {
+      ok: true,
+      movedBytes: Math.max(0, before.totalBytes - after.totalBytes),
+      usage: after,
+    };
+  });
 
   handle('settings:chooseClaude', async () => {
     const isMac = process.platform === 'darwin';
@@ -325,20 +463,15 @@ app.whenReady().then(async () => {
   createWindow();
   createTray();
 
-  await launcher.adopt();
+  await launcher.refresh();
   pushState();
 
-  // One cheap timer keeps running-state, the tray, and the UI in agreement.
+  // Noticing that an instance has exited costs nothing - it is a signal-0 to a
+  // known pid - so that runs on a short timer, and pushState drops the tick
+  // when nothing changed. Reading the process list is the expensive part and
+  // keeps its own, slower, visibility-aware clock.
   statusTimer = setInterval(pushState, 2500);
-  // Memory and re-adoption both cost a process spawn to read, so they share a
-  // slower clock than the plain status push.
-  usageTimer = setInterval(() => {
-    launcher
-      .refreshRunning()
-      .then(() => launcher.refreshUsage())
-      .then(pushState);
-  }, 5000);
-  launcher.refreshUsage().then(pushState);
+  scheduleRefresh(REFRESH_VISIBLE_MS);
 
   nativeTheme.on('updated', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -359,5 +492,5 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   if (statusTimer) clearInterval(statusTimer);
-  if (usageTimer) clearInterval(usageTimer);
+  if (refreshTimer) clearTimeout(refreshTimer);
 });

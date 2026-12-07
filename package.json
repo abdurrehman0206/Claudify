@@ -14,18 +14,23 @@
     "url": "https://github.com/abdurrehman0206/Claudify/issues"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.12"
   },
   "scripts": {
     "start": "electron .",
     "icons": "electron tools/make-icons.js",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win"
+    "dist:win": "electron-builder --win",
+    "test": "node --test \"test/*.test.js\"",
+    "lint": "eslint ."
   },
   "devDependencies": {
-    "electron": "^33.0.0",
-    "electron-builder": "^25.0.0"
+    "@eslint/js": "^10.0.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0"
   },
   "build": {
     "appId": "dev.claudify.app",

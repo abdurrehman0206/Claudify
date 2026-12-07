@@ -465,6 +465,15 @@ button:disabled:active {
   color: var(--text);
 }
 
+.banner.info {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.banner.info svg {
+  color: var(--success);
+}
+
 .banner svg {
   margin-top: 1px;
 }
@@ -642,6 +651,13 @@ button:disabled:active {
 
 .menu button:hover {
   background: var(--surface-hover);
+}
+
+.menu button:disabled,
+.menu button:disabled:hover {
+  background: transparent;
+  color: var(--text-faint);
+  cursor: default;
 }
 
 .menu button.destructive {

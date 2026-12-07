@@ -26,9 +26,10 @@ contextBridge.exposeInMainWorld('claudify', {
 
   listSessions: () => ipcRenderer.invoke('sessions:list'),
   openSession: (payload) => ipcRenderer.invoke('sessions:open', payload),
-  listArchived: () => ipcRenderer.invoke('sessions:archived'),
   unarchiveSession: (payload) => ipcRenderer.invoke('sessions:unarchive', payload),
-  usage: (id) => ipcRenderer.invoke('profile:usage', id),
+
+  diskUsage: (payload) => ipcRenderer.invoke('profile:usage', payload),
+  clearCache: (id) => ipcRenderer.invoke('profile:clearCache', id),
 
   chooseClaude: () => ipcRenderer.invoke('settings:chooseClaude'),
   clearClaude: () => ipcRenderer.invoke('settings:clearClaude'),
