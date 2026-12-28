@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('claudify', {
   diskUsage: (payload) => ipcRenderer.invoke('profile:usage', payload),
   clearCache: (id) => ipcRenderer.invoke('profile:clearCache', id),
   clearVm: (id) => ipcRenderer.invoke('profile:clearVm', id),
+  setCoworkVm: (payload) => ipcRenderer.invoke('profile:setCoworkVm', payload),
   makeMain: (id) => ipcRenderer.invoke('profile:makeMain', id),
 
   getUsage: () => ipcRenderer.invoke('usage:get'),

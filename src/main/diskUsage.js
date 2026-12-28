@@ -33,8 +33,13 @@ const VM_BUNDLE = 'claudevm.bundle';
  * beside the bundle is disposable, and inside the bundle everything is except
  * `sessiondata.*` (the disk your Cowork sessions wrote to) and the
  * `.cowork-adopted` marker. The image, kernel and initrd are downloads Claude
- * fetches again when Cowork is next used. Following Claude's own list, rather
- * than guessing from file sizes, is what makes clearing this safe to offer.
+ * fetches again. Following Claude's own list, rather than guessing from file
+ * sizes, is what makes clearing this safe to offer.
+ *
+ * When it fetches them again is the catch. The keepsakes are also what Claude
+ * looks for at startup to decide a profile uses the VM, so with the VM on the
+ * image is back the next time the profile opens - which is why clearing is
+ * only offered once the VM has been turned off. See coworkVm.js.
  */
 function isVmKeepsake(name) {
   return name.startsWith('sessiondata.') || name === '.cowork-adopted';
@@ -60,6 +65,33 @@ async function vmClearable(directory) {
     if (!isVmKeepsake(name)) found.push(path.join(root, VM_BUNDLE, name));
   }
   return found;
+}
+
+/**
+ * Gathers everything vmClearable names into one folder inside vm_bundles and
+ * returns that folder, or null when there was nothing to gather. One folder,
+ * so that it arrives in the Trash as a single item that can be put back whole.
+ * These are renames within one directory tree, so they take no time and no
+ * extra space however large the image is.
+ */
+async function gatherVmImage(directory, now = new Date()) {
+  const targets = await vmClearable(directory);
+  if (targets.length === 0) return null;
+
+  const vmRoot = path.join(directory, VM_DIRECTORY);
+  const two = (value) => String(value).padStart(2, '0');
+  const stamp = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())} ${two(now.getHours())}${two(now.getMinutes())}`;
+  const holding = path.join(vmRoot, `Cowork VM image (cleared ${stamp})`);
+
+  for (const target of targets) {
+    // Left here by an attempt earlier in this same minute that got no
+    // further: it is already where everything else is going.
+    if (target === holding) continue;
+    const destination = path.join(holding, path.relative(vmRoot, target));
+    await fsp.mkdir(path.dirname(destination), { recursive: true });
+    await fsp.rename(target, destination);
+  }
+  return holding;
 }
 
 /** Size of one path, whether it is a file or a directory. */
@@ -176,5 +208,6 @@ module.exports = {
   measure,
   cacheDirectories,
   vmClearable,
+  gatherVmImage,
   isVmKeepsake,
 };

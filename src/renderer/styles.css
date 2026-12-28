@@ -629,6 +629,10 @@ button:disabled:active {
   right: 0;
   top: calc(100% + 5px);
   min-width: 194px;
+  /* As wide as its longest item, so an item that names a size ("frees
+     12.2 GB") stays on one line instead of breaking in the middle of it. */
+  width: max-content;
+  max-width: 340px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -927,6 +931,12 @@ code {
 .hint {
   font-size: 12px;
   color: var(--text-dim);
+}
+
+/* A confirmation that has two things to say keeps them in two paragraphs. */
+#confirm-text {
+  white-space: pre-line;
+  line-height: 1.5;
 }
 
 .mono {

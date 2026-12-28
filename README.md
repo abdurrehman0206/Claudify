@@ -64,9 +64,10 @@ How the switch gets there differs by platform:
 - **It does not trust its own UI with these promises.** Every id and path the
   window sends is checked in the main process before it reaches the disk: a
   profile's folder must sit inside Claudify's profiles folder, the existing
-  Claude install is refused as the target of an MCP copy or a delete, and the
-  one file Claudify edits in Claude's storage must be inside that profile's own
-  session folder.
+  Claude install is refused as the target of an MCP copy or a delete, a session
+  file Claudify edits must be inside that profile's own session folder, and the
+  only thing it changes inside a settings file is the one key that turns the
+  Cowork VM off.
 
 ### The isolation check
 
@@ -218,20 +219,40 @@ things, and the card names the last two when they are there:
 **Each profile is also a full Claude data directory.** A fresh one is small, but
 a profile that has used Cowork holds its own copy of the VM image, which alone
 runs past 10 GB. The size is shown on each card, and hovering it says how much
-is the VM image and how much is cache. Two items in a profile's menu give space
-back, both by moving things to the Trash and both refused while that profile is
-running:
+is the VM image and how much is cache. A profile's menu gives space back in two
+ways, both by moving things to the Trash:
 
 - *Clear cache* moves the browser caches — the folders Chromium rebuilds on
-  demand, and nothing else.
-- *Clear Cowork VM image…* moves the Linux image Cowork runs in. Claude
-  downloads it again the next time Cowork is used in that profile. The disk your
-  Cowork sessions wrote to (`sessiondata.*`) is kept. What counts as "the image"
-  is taken from Claude Desktop's own rule for that folder, not guessed from file
-  sizes.
+  demand, and nothing else. Refused while that profile is running.
+- *Turn off Cowork VM…* stops Claude keeping the virtual machine at all, and
+  moves the image it has to the Trash.
 
-Both are offered for the main install as well, since neither touches a session
-or a setting.
+**The Cowork VM is a setting, not a clean-up.** Moving the image to the Trash
+does not last by itself. The folder still holds what tells Claude that this
+profile uses the VM — the disk your Cowork sessions wrote to (`sessiondata.*`)
+and a marker file — so Claude downloads the whole image again, usually the next
+time the profile opens.
+
+What stops it is Claude's own preference for the VM, `secureVmFeaturesEnabled`
+in the profile's `claude_desktop_config.json`. With it `false`, Claude neither
+downloads nor starts the VM. *Turn off Cowork VM…* writes that one key and
+*Turn on Cowork VM…* removes it again; the file as it was is kept beside it as
+a timestamped `.bak` first, and a file that is not valid JSON is refused rather
+than touched. While it is off the card says
+*Cowork VM off*, and Cowork tasks on this computer do not run in that profile.
+Chats, Code sessions and the sign-in are not affected.
+
+Claude reads the setting once, at startup, and writes its whole preferences
+block back from memory whenever any preference changes. So it can only be
+changed while that profile is closed; if it is open, Claudify says so and offers
+to quit it first.
+
+Once the VM is off, *Clear Cowork VM image…* appears for anything still there.
+The session disk is kept either way, and what counts as "the image" is taken
+from Claude Desktop's own rule for that folder, not guessed from file sizes.
+
+All of this is offered for the main install as well. The VM setting is the only
+thing Claudify writes into the main install's settings file.
 
 **MCP servers are per profile — but Claudify can copy them for you.** Claude
 reads `claude_desktop_config.json` from inside the user-data directory, so a new
@@ -339,6 +360,7 @@ src/
     store.js         profiles.json, Trash-based deletion
     paths.js         every path Claudify owns
     mcpConfig.js     copying claude_desktop_config.json between profiles
+    coworkVm.js      Claude's Cowork VM setting: the one key Claudify writes
     codeSessions.js  the Sessions tab: transcripts, owners, archived
     diskUsage.js     profile size; what counts as cache and as VM image
     tokenUsage.js    token usage index built from Claude Code transcripts

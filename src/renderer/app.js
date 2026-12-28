@@ -11,6 +11,7 @@ let state = {
   installation: null,
   claudePathOverride: null,
   usage: {},
+  coworkVm: {},
   loadError: null,
 };
 
@@ -20,6 +21,10 @@ let openMenuId = null;
 let dismissedError = null;
 let mcpTarget = null;
 let notice = null; // a one-off confirmation, shown until dismissed
+// What went wrong with the last thing asked for, shown until dismissed. Kept
+// apart from state.loadError, which every state update from the main process
+// replaces: held there, a refusal was gone again before it could be read.
+let problem = null;
 
 // Size on disk per profile id. Asked for separately from the pushed state:
 // measuring a profile means walking tens of thousands of files, which has no
@@ -136,6 +141,24 @@ function renderBanners() {
     host.appendChild(banner);
   }
 
+  if (problem) {
+    const banner = document.createElement('div');
+    banner.className = 'banner error';
+    banner.appendChild(svg(ICON.warning));
+    const body = document.createElement('div');
+    body.className = 'banner-body';
+    body.textContent = problem;
+    banner.appendChild(body);
+    const close = document.createElement('button');
+    close.textContent = 'Dismiss';
+    close.addEventListener('click', () => {
+      problem = null;
+      renderBanners();
+    });
+    banner.appendChild(close);
+    host.appendChild(banner);
+  }
+
   if (state.loadError && state.loadError !== dismissedError) {
     const banner = document.createElement('div');
     banner.className = 'banner error';
@@ -157,13 +180,14 @@ function renderBanners() {
 
 function showError(message) {
   if (!message) return;
-  state.loadError = message;
-  dismissedError = null;
+  problem = message;
   renderBanners();
 }
 
+// Something worked, so whatever was refused before it is no longer news.
 function showNotice(message) {
   notice = message || null;
+  if (notice) problem = null;
   renderBanners();
 }
 
@@ -235,12 +259,99 @@ function confirmClearVm(profile) {
   askConfirm({
     title: `Clear ${profile.name}'s Cowork VM image?`,
     text:
-      `This moves ${formatBytes(bytes)} to the Trash: the Linux image Cowork runs in. ` +
-      'Claude downloads it again the next time you use Cowork in this profile, which takes a few minutes. ' +
+      `This moves ${formatBytes(bytes)} to the Trash: what is left of the Linux image Cowork runs in. ` +
+      'The Cowork VM is off in this profile, so Claude will not download it again until you turn it back on. ' +
       'The disk your Cowork sessions wrote to is kept, and so are your sign-in, chats and Code sessions.',
     action: 'Move image to Trash',
     danger: true,
     run: () => clearSpace(profile, 'vm'),
+  });
+}
+
+// ------------------------------------------------------------- Cowork VM
+
+/** Claude's own Cowork VM setting for a profile: 'on', 'off' or 'unknown'. */
+function coworkVmState(profile) {
+  return (state.coworkVm || {})[profile.id] || 'on';
+}
+
+async function setCoworkVm(profile, enabled, quit) {
+  // Quitting Claude takes a few seconds, and a window that has gone quiet
+  // after a button press reads as a button that did nothing.
+  const direction = enabled ? 'on' : 'off';
+  showNotice(
+    quit
+      ? `Quitting “${profile.name}” and turning its Cowork VM ${direction}…`
+      : `Turning the Cowork VM ${direction} for “${profile.name}”…`
+  );
+
+  const result = await api.setCoworkVm({ id: profile.id, enabled, quit });
+  if (!result || result.error) {
+    notice = null;
+    showError((result && result.error) || 'Could not change the Cowork VM setting.');
+    await refresh();
+    return;
+  }
+
+  if (result.usage) disk[profile.id] = result.usage;
+  if (enabled) {
+    showNotice(
+      `The Cowork VM is back on for “${profile.name}”. Claude downloads its image again, usually the next time the profile opens.`
+    );
+  } else if (result.clearError) {
+    showNotice(
+      `The Cowork VM is off for “${profile.name}”, but its image could not be moved to the Trash: ${result.clearError} ` +
+        'Claude deletes most of it itself the next time the profile opens.'
+    );
+  } else if (result.movedBytes) {
+    showNotice(
+      `The Cowork VM is off for “${profile.name}”, and its image (${formatBytes(result.movedBytes)}) is in the Trash. Empty the Trash to get the space back.`
+    );
+  } else {
+    showNotice(`The Cowork VM is off for “${profile.name}”. Claude will not download it again.`);
+  }
+  await refresh();
+}
+
+// Clearing the image is not enough to be rid of it: while the VM is on,
+// Claude puts a missing image back the next time the profile opens. So the
+// thing to offer is the setting, and clearing comes with turning it off.
+function confirmCoworkVm(profile, enable) {
+  const running = Boolean(state.running[profile.id]);
+  const bytes = (disk[profile.id] || {}).vmClearableBytes || 0;
+  const quitting = running
+    ? `\n\n“${profile.name}” is open, so Claudify quits it first. Anything still running in it stops.`
+    : '';
+
+  if (enable) {
+    askConfirm({
+      title: `Turn the Cowork VM back on for “${profile.name}”?`,
+      text:
+        'Claude will download the Linux image Cowork runs in again, about 12 GB, usually the next time this profile opens. ' +
+        'Cowork tasks on this computer work again once it has.' +
+        quitting,
+      action: running ? 'Quit and turn on' : 'Turn on',
+      danger: running,
+      run: () => setCoworkVm(profile, true, running),
+    });
+    return;
+  }
+
+  const image =
+    bytes >= 1024 * 1024
+      ? ` The image it has now (${formatBytes(bytes)}) moves to the Trash.`
+      : '';
+  askConfirm({
+    title: `Turn off the Cowork VM for “${profile.name}”?`,
+    text:
+      'Cowork runs in a Linux virtual machine that Claude keeps inside this profile. It takes about 12 GB, and Claude downloads it again whenever it goes missing. ' +
+      `Turning it off changes Claude's own setting for it, so Claude stops downloading and starting it.${image}` +
+      '\n\nCowork tasks, and anything else Claude runs in that machine on this computer, will not work in this profile until you turn it back on. ' +
+      'Chats, Code sessions, your sign-in and the disk your Cowork sessions wrote to are not touched.' +
+      quitting,
+    action: running ? 'Quit and turn off' : 'Turn off',
+    danger: running,
+    run: () => setCoworkVm(profile, false, running),
   });
 }
 
@@ -328,6 +439,9 @@ function buildCard(profile) {
     bits.push(`${formatBytes(size.totalBytes)} on disk`);
     meta.title = diskBreakdown(size);
   }
+  // Said on the card because it is otherwise invisible until Cowork refuses
+  // to start, weeks after it was switched off.
+  if (coworkVmState(profile) === 'off') bits.push('Cowork VM off');
   meta.textContent = bits.join(' · ');
   body.appendChild(meta);
 
@@ -456,18 +570,35 @@ function buildMenu(profile) {
         : 'Moves this profile\'s browser caches to the Trash. Sign-in and settings are untouched.',
     }
   );
-  item(
-    size.vmClearableBytes >= megabyte
-      ? `Clear Cowork VM image (${formatBytes(size.vmClearableBytes)})…`
-      : 'Clear Cowork VM image',
-    () => confirmClearVm(profile),
-    {
-      disabled: running || !(size.vmClearableBytes >= megabyte),
-      title: running
-        ? 'Quit this profile first — its Cowork VM has the image open.'
-        : 'Moves the Linux image Cowork runs in to the Trash. Claude downloads it again when needed.',
+  // The Cowork VM is a setting rather than a clean-up: while it is on, Claude
+  // downloads a cleared image again the next time the profile opens. So what
+  // is offered is turning it off, which clears the image as part of it, and
+  // clearing by itself only for what is still there once it is off.
+  const hasImage = size.vmClearableBytes >= megabyte;
+  if (coworkVmState(profile) === 'off') {
+    if (hasImage) {
+      item(`Clear Cowork VM image (${formatBytes(size.vmClearableBytes)})…`, () => confirmClearVm(profile), {
+        disabled: running,
+        title: running
+          ? 'Quit this profile first. Claude may still be removing the image itself.'
+          : 'Moves what is left of the Linux image Cowork runs in to the Trash. It stays gone while the VM is off.',
+      });
     }
-  );
+    item('Turn on Cowork VM…', () => confirmCoworkVm(profile, true), {
+      title: 'Lets Claude download and run the Linux virtual machine Cowork uses again.',
+    });
+  } else {
+    item(
+      hasImage
+        ? `Turn off Cowork VM (frees ${formatBytes(size.vmClearableBytes)})…`
+        : 'Turn off Cowork VM…',
+      () => confirmCoworkVm(profile, false),
+      {
+        title:
+          'Stops Claude downloading and running the Linux virtual machine Cowork uses, and moves its image to the Trash.',
+      }
+    );
+  }
 
   if (!isMain) {
     const main = state.profiles.find((p) => p.kind === 'main');
