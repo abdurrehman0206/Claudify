@@ -18,6 +18,7 @@ const paths = require('./paths');
 const locator = require('./locator');
 const mcpConfig = require('./mcpConfig');
 const codeSessions = require('./codeSessions');
+const coworkVm = require('./coworkVm');
 const diskUsage = require('./diskUsage');
 const guard = require('./guard');
 const icon = require('./icon');
@@ -41,6 +42,12 @@ let lastTraySignature = null;
 const REFRESH_VISIBLE_MS = 5000;
 const REFRESH_HIDDEN_MS = 30000;
 const DISK_USAGE_TTL_MS = 5 * 60 * 1000;
+
+// How long a profile that was asked to quit is given to be gone. Claude with
+// work in hand takes several seconds to close, and its Cowork VM is a system
+// process that follows a few seconds after that.
+const QUIT_WAIT_MS = 20000;
+const VM_STOP_WAIT_MS = 15000;
 
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) {
@@ -140,6 +147,19 @@ function createTray() {
 
 // ------------------------------------------------------------------- state
 
+/** Claude's own Cowork VM setting, per profile: 'on', 'off' or 'unknown'. */
+function coworkVmStates() {
+  const states = {};
+  for (const profile of store.allProfiles()) {
+    try {
+      states[profile.id] = coworkVm.read(profileDirectory(profile.id));
+    } catch {
+      states[profile.id] = 'unknown';
+    }
+  }
+  return states;
+}
+
 function currentState() {
   const status = launcher.status();
   return {
@@ -149,6 +169,7 @@ function currentState() {
     running: status.running,
     unverified: status.unverified,
     usage: status.usage || {},
+    coworkVm: coworkVmStates(),
     installation: status.installation,
     claudePathOverride: store.settings.claudePath || null,
     dataPath: paths.profilesRoot(),
@@ -255,6 +276,33 @@ async function assertStopped(id, what) {
   }
 }
 
+/**
+ * Quits a profile and holds the caller until it is really stopped, VM
+ * included - then applies the same rule as assertStopped, so a Claude that
+ * would not close ("you still have work running") ends in a message rather
+ * than in a write underneath it.
+ */
+async function quitAndAssertStopped(id, what) {
+  await launcher.quitAndWait(id, QUIT_WAIT_MS);
+
+  // The VM is a system process that goes a few seconds after the app does.
+  // Only that is waited for: a Claude that is itself still there after being
+  // given its time is not going to go, and is reported at once.
+  const deadline = Date.now() + VM_STOP_WAIT_MS;
+  for (;;) {
+    await launcher.refresh();
+    if (launcher.isRunning(id) || !launcher.hasVirtualMachine(id)) break;
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  if (launcher.isRunning(id)) {
+    throw new Error(
+      `${knownProfile(id).name} did not close when asked, so nothing was changed. Quit it yourself, then try again.`
+    );
+  }
+  await assertStopped(id, what);
+}
+
 // ------------------------------------------------------------- token usage
 
 const usage = { scanning: false, progress: null, summary: null, error: null, updatedAt: null };
@@ -353,6 +401,26 @@ function measureProfile(id, { fresh = false } = {}) {
   return pending;
 }
 
+/**
+ * Moves a stopped profile's Cowork VM image to the Trash, leaving the disk
+ * its sessions wrote to. What counts as "the image" is Claude's own rule, in
+ * diskUsage.vmClearable.
+ */
+async function moveVmImageToTrash(id, directory) {
+  if ((await diskUsage.vmClearable(directory)).length === 0) {
+    return { movedBytes: 0, usage: await measureProfile(id) };
+  }
+
+  const before = await measureProfile(id, { fresh: true });
+  const holding = await diskUsage.gatherVmImage(directory);
+  if (holding) await shell.trashItem(holding);
+  const after = await measureProfile(id, { fresh: true });
+  return {
+    movedBytes: Math.max(0, before.totalBytes - after.totalBytes),
+    usage: after,
+  };
+}
+
 // -------------------------------------------------------------------- IPC
 
 function registerIPC() {
@@ -395,7 +463,8 @@ function registerIPC() {
   // read-only; handing one to a profile goes through Claude's own deep link.
   handle('sessions:list', () => codeSessions.listSessions(store.allProfiles()));
 
-  // The one write into Claude's own storage: clearing an archive flag.
+  // One of the two things Claudify edits in place inside Claude's own storage
+  // (the other is the Cowork VM setting, below): clearing an archive flag.
   // Refused while that profile runs, and confined to its session folder.
   handle('sessions:unarchive', (_event, payload) => {
     const { file, profileId } = payload || {};
@@ -508,35 +577,66 @@ function registerIPC() {
     };
   });
 
-  // Moves a stopped profile's Cowork VM image to the Trash, leaving the disk
-  // its sessions wrote to. What counts as "the image" is Claude's own rule,
-  // in diskUsage.vmClearable. Everything is gathered into one folder first so
-  // it arrives in the Trash as a single item that can be put back whole.
+  // Moves what is left of a stopped profile's Cowork VM image to the Trash.
+  // Refused while the VM is on. Claude treats a missing image as something to
+  // repair: the folder still holds what tells it this profile uses the VM, so
+  // the next start downloads all of it again, and clearing it has cost a
+  // 12 GB download to free nothing for longer than the profile stayed closed.
   handle('profile:clearVm', async (_event, id) => {
     const directory = profileDirectory(id);
-    await assertStopped(id, 'Its Cowork VM has the image open.');
-
-    const targets = await diskUsage.vmClearable(directory);
-    if (targets.length === 0) return { ok: true, movedBytes: 0, usage: await measureProfile(id) };
-
-    const before = await measureProfile(id, { fresh: true });
-    const vmRoot = path.join(directory, 'vm_bundles');
-    const now = new Date();
-    const two = (value) => String(value).padStart(2, '0');
-    const stamp = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())} ${two(now.getHours())}${two(now.getMinutes())}`;
-    const holding = path.join(vmRoot, `Cowork VM image (cleared ${stamp})`);
-    for (const target of targets) {
-      const destination = path.join(holding, path.relative(vmRoot, target));
-      fs.mkdirSync(path.dirname(destination), { recursive: true });
-      fs.renameSync(target, destination);
+    const profile = knownProfile(id);
+    if (coworkVm.read(directory) !== 'off') {
+      throw new Error(
+        `Turn off the Cowork VM for ${profile.name} first. While it is on, Claude downloads the image again the next time the profile opens.`
+      );
     }
-    await shell.trashItem(holding);
+    await assertStopped(id, 'Claude may still be removing the image itself.');
+    return { ok: true, ...(await moveVmImageToTrash(id, directory)) };
+  });
 
-    const after = await measureProfile(id, { fresh: true });
+  // Turns Claude's Cowork VM off, or back on, for one profile - the main
+  // install included, because that is where the other copy of the image is.
+  // It is Claude's own setting (see coworkVm.js), written only while that
+  // profile is closed: Claude reads it at startup and saves over it while it
+  // runs. `quit` is the window saying the person was told the profile is open
+  // and agreed to have it closed; without it a running profile is refused.
+  //
+  // Off also moves the image to the Trash. With the setting off Claude would
+  // delete most of it at its next start anyway, and the reason for asking is
+  // to have the space back now.
+  handle('profile:setCoworkVm', async (_event, payload) => {
+    const { id, enabled, quit } = payload || {};
+    const on = enabled === true;
+    const directory = profileDirectory(id);
+    const profile = knownProfile(id);
+    const why = 'Claude reads this setting when it starts, and saves over it while it runs.';
+
+    if (quit === true) await quitAndAssertStopped(id, why);
+    else await assertStopped(id, why);
+
+    const written = coworkVm.set(directory, on);
+    if (!written.ok) {
+      throw new Error(`The Cowork VM setting for ${profile.name} was not changed. ${written.error}`);
+    }
+
+    let cleared = { movedBytes: 0, usage: null };
+    let clearError = null;
+    if (!on) {
+      try {
+        cleared = await moveVmImageToTrash(id, directory);
+      } catch (error) {
+        clearError = error.message || String(error);
+      }
+    }
+
+    pushState();
     return {
       ok: true,
-      movedBytes: Math.max(0, before.totalBytes - after.totalBytes),
-      usage: after,
+      enabled: on,
+      changed: written.changed,
+      movedBytes: cleared.movedBytes,
+      clearError,
+      usage: cleared.usage || (await measureProfile(id)),
     };
   });
 
